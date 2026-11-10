@@ -36,8 +36,9 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from app.utils.platform import IS_WINDOWS
-from app.utils.platform.display import per_monitor_dpi as _per_monitor_dpi
+from app.core import Config
+from app.utils import IS_WINDOWS
+from app.utils import display as _utils_display
 
 if TYPE_CHECKING:
     import pyautogui
@@ -56,13 +57,13 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 from app.models.emulator import DeviceInfo
-from app.tools.error_screenshot import save_error_screenshot
-from app.tools.ocr import ocr_image
-from app.utils import get_logger, resource_path
+from app.tools import error_screenshot as _tool_error_screenshot
+from app.tools import ocr as _tool_ocr
+from app.utils import get_logger
 
 logger = get_logger("终末地登录")
 
-_IMAGE_ROOT = resource_path("MaaFW", "image", "EndFieldPC")
+_IMAGE_ROOT = Config.resource_path / "MaaFW" / "image" / "EndFieldPC"
 _TEMPLATES = {
     "logout": (
         _IMAGE_ROOT / "登出-1080p.png",
@@ -175,7 +176,7 @@ def _client_size(hwnd: int, *, check_ratio: bool = True) -> tuple[int, int]:
 def _capture_window_image(
     hwnd: int, *, activate: bool = True, check_ratio: bool = True
 ) -> Image.Image:
-    with _per_monitor_dpi():
+    with _utils_display.per_monitor_dpi():
         if activate:
             _activate_window(hwnd)
         width, height = _client_size(hwnd, check_ratio=check_ratio)
@@ -209,7 +210,7 @@ def _save_error_screenshot(
         if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
             raise RuntimeError("终末地主窗口无效或已最小化，无法保存错误截图")
         # 诊断图保留实际客户区，不受登录识别的画面比例限制。
-        screenshot_path = save_error_screenshot(
+        screenshot_path = _tool_error_screenshot.save_error_screenshot(
             _capture_window_image(hwnd, activate=False, check_ratio=False),
             "maaend-login",
             "login-error",
@@ -260,7 +261,7 @@ def _read_text(frame: np.ndarray, roi: Box) -> list[OCRItem]:
 
 
 def _click_box(hwnd: int, box: Box, *, activate: bool = True) -> None:
-    with _per_monitor_dpi():
+    with _utils_display.per_monitor_dpi():
         if activate:
             _activate_window(hwnd)
         width, height = _client_size(hwnd)
@@ -269,14 +270,14 @@ def _click_box(hwnd: int, box: Box, *, activate: bool = True) -> None:
         client_y = round((y + box_height / 2) * height / _FRAME_HEIGHT)
         screen_x, screen_y = win32gui.ClientToScreen(hwnd, (client_x, client_y))
 
-    original_position = pyautogui.position()
-    try:
-        pyautogui.moveTo(screen_x, screen_y)
-        time.sleep(0.5)
-        pyautogui.click()
-        time.sleep(0.5)
-    finally:
-        pyautogui.moveTo(*original_position)
+        original_position = pyautogui.position()
+        try:
+            pyautogui.moveTo(screen_x, screen_y)
+            time.sleep(0.5)
+            pyautogui.click()
+            time.sleep(0.5)
+        finally:
+            pyautogui.moveTo(*original_position)
 
 
 def _press_escape(hwnd: int) -> None:
@@ -427,7 +428,7 @@ async def _open_login_form(
             if not win32gui.IsWindow(hwnd):
                 continue
             raise
-        items = await asyncio.to_thread(ocr_image, frame)
+        items = await asyncio.to_thread(_tool_ocr.ocr_image, frame)
         state, progress, confirm = _startup_state(items)
         progress_changed = bool(progress and progress != last_progress)
         if state or progress:

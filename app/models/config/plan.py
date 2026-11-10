@@ -22,15 +22,18 @@
 from __future__ import annotations
 
 import calendar
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import Field
 
 from app.config import (
     ConfigGroup,
+    UiVisibility,
+    ui,
 )
-from app.utils.constants import UTC4, game_now
+from app.utils import constants as _utils_constants
 
 from .base import DomainEntry
 from .shared import (
@@ -73,13 +76,15 @@ class PlanDaysConfig(DomainEntry):
 
 class WeeklyKeyPlan(PlanDaysConfig):
     def get_current_key(self):
-        key = getattr(self, self.current_group(datetime.now(tz=UTC4))).Key
-        return key.model_dump(exclude_none=True, exclude={"Event"})
+        key = getattr(
+            self, self.current_group(datetime.now(tz=_utils_constants.UTC4))
+        ).Key
+        return key.model_dump(exclude_none=True)
 
 
 class MaaPlanConfig(PlanDaysConfig):
     def get_current_info(self, name: str, server: str | None = None):
-        group = self.current_group(game_now(server))
+        group = self.current_group(_utils_constants.game_now(server))
         return getattr(getattr(self, group), name)
 
     "MAA计划表配置"
@@ -409,6 +414,12 @@ class MaaEndPlanConfig(WeeklyKeyPlan):
 class BAAHPlanConfig(WeeklyKeyPlan):
     "BAAH 计划表配置。"
 
+    def get_current_key(self) -> dict[str, list[int]]:
+        """活动关卡由 BAAH 自身配置维护，不从计划表下发。"""
+        key = super().get_current_key()
+        key.pop("Event", None)
+        return key
+
     class ALLFields(ConfigGroup):
         Key: schema_model.BAAHPlanKey = Field(
             description="BAAH 计划表专项 key",
@@ -668,7 +679,48 @@ class MSSPlanConfig(WeeklyKeyPlan):
         return normalized_data
 
 
+class UniversalPlanConfig(PlanDaysConfig):
+    """完整原生配置的按日轮换；初版由通用脚本消费。"""
+
+    class InfoFields(ConfigGroup):
+        Name: str = Field(default="新通用脚本计划表", description="计划表名称")
+        Mode: Literal["ALL", "Weekly", "Rotate"] = Field(
+            default="Weekly", description="计划表模式"
+        )
+        RotateDays: Annotated[int, Field(ge=1, le=31)] = Field(
+            default=7, description="多天轮换天数"
+        )
+        ResetHour: Annotated[int, Field(ge=0, le=23)] = Field(
+            default=4, description="本地换日小时"
+        )
+        ResetMinute: Annotated[int, Field(ge=0, le=59)] = Field(
+            default=0, description="本地换日分钟"
+        )
+        ScriptId: Annotated[UUID | None, ui(visibility=UiVisibility.DISABLE)] = Field(
+            default=None, description="所属脚本"
+        )
+
+    Info: InfoFields = Field(default_factory=InfoFields)
+
+    def current_group(self, now: datetime) -> str:
+        shifted = now - timedelta(
+            hours=self.Info.ResetHour, minutes=self.Info.ResetMinute
+        )
+        return super().current_group(shifted)
+
+
+type PlanConfigType = (
+    MaaPlanConfig
+    | MaaEndPlanConfig
+    | BAAHPlanConfig
+    | MSSPlanConfig
+    | UniversalPlanConfig
+)
+
+
 __all__ = [
+    "PlanConfigType",
+    "UniversalPlanConfig",
     "WeeklyKeyPlan",
     "MaaPlanConfig",
     "MaaEndPlanConfig",

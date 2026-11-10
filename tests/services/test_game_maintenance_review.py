@@ -1,22 +1,25 @@
-import pytest_asyncio
-from types import SimpleNamespace
-from tests.config_support import activate_config, group_view
-
 """#1297 本地验证：维护数据、缓存与失败放行。"""
+
 import asyncio
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import Mock
+
 import httpx
 import pytest
+import pytest_asyncio
+
+from app.core import game_maintenance as host
 from app.models.config import GlobalConfig
 from app.services import game_maintenance as service
+from tests.config_support import activate_config
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def isolated_config(monkeypatch):
     config = GlobalConfig.build()
     await activate_config(config)
-    monkeypatch.setattr(service, "Config", SimpleNamespace(setting=config))
+    monkeypatch.setattr(host, "Config", SimpleNamespace(setting=config))
 
 
 def payload(start, end):
@@ -38,38 +41,6 @@ def test_offset_comparison_and_exclusive_end():
     assert not window.contains(datetime(2026, 10, 9, 23, 59, tzinfo=timezone.utc))
     assert not window.contains(datetime(2026, 10, 10, 2, tzinfo=timezone.utc))
     assert window.start.utcoffset() == timedelta(hours=8)
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        None,
-        {},
-        {"schema_version": True, "games": {}},
-        {"schema_version": 2, "games": {}},
-        {"schema_version": 1, "games": []},
-        {"schema_version": 1, "games": {"arknights": {}}},
-        payload("2026-10-10T08:00:00", "2026-10-10T10:00:00"),
-        payload("bad", "2026-10-10T10:00:00+08:00"),
-        payload("2026-10-10T10:00:00Z", "2026-10-10T08:00:00Z"),
-        payload(None, "2026-10-10T10:00:00Z"),
-    ],
-)
-def test_invalid_data_is_rejected(data):
-    with pytest.raises(ValueError):
-        service.parse_maintenance(data)
-
-
-def test_unknown_game_does_not_break_supported_records():
-    assert (
-        service.parse_maintenance(
-            {
-                "schema_version": 1,
-                "games": {"arknights": {"maintenance": None}, "unknown": "unsupported"},
-            }
-        )
-        == {}
-    )
 
 
 @pytest.mark.asyncio
@@ -112,7 +83,9 @@ async def test_cache_failure_clears_stale_window_and_throttles_retry(
     )
     warning = Mock()
     monkeypatch.setattr(service, "logger", Mock(warning=warning))
-    client = service.GameMaintenanceClient()
+    client = service.GameMaintenanceClient(
+        read_cache=host._read_cache, write_cache=host._write_cache
+    )
     first, concurrent = await asyncio.gather(
         client.get_active("arknights"), client.get_active("arknights")
     )

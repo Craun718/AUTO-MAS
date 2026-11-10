@@ -1,14 +1,14 @@
 <template>
   <ScriptEditHeader
     script-type="BetterGI"
-    :title="t('edit.editScript')"
+    :title="t('core.edit.editScript')"
     :doc-url="MAS_DOC_URLS.scripts"
     @cancel="handleCancel"
   />
 
   <ConfigLockPanel :script-id="scriptId" content-class="script-edit-content">
     <a-card
-      :title="t('edit.bettergiScriptConfiguration')"
+      :title="t('core.edit.bettergiScriptConfiguration')"
       :loading="pageLoading"
       class="config-card"
     >
@@ -19,22 +19,21 @@
       <a-form :model="formData" :rules="rules" layout="vertical" class="config-form">
         <div class="form-section">
           <div class="section-header">
-            <h3>{{ t('edit.basicInfo') }}</h3>
+            <h3>{{ t('core.edit.basicInfo') }}</h3>
           </div>
           <a-row :gutter="24">
             <a-col :span="8">
               <a-form-item name="name">
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.scriptName') }}
-                    <a-tooltip :title="t('edit.bettergiInstanceNameHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.scriptName')"
+                    :hint="t('core.edit.bettergiInstanceNameHint')"
+                    variant="form"
+                  />
                 </template>
                 <a-input
                   v-model:value="formData.name"
-                  :placeholder="t('edit.enterScriptName')"
+                  :placeholder="t('core.edit.enterScriptName')"
                   size="large"
                   class="modern-input"
                   @blur="handleChange('Info', 'Name', formData.name)"
@@ -44,52 +43,44 @@
             <a-col :span="16">
               <a-form-item name="path" :rules="rules.path">
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.bettergiPath') }}
-                    <a-tooltip :title="t('edit.bettergiPickExeDir')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-group compact class="path-input-group">
-                  <a-input
-                    v-model:value="formData.path"
-                    :placeholder="t('edit.bettergiPickExeDirPlaceholder')"
-                    size="large"
-                    class="path-input"
-                    readonly
+                  <FieldLabelWithHint
+                    :text="t('core.edit.bettergiPath')"
+                    :hint="t('core.edit.bettergiPickExeDir')"
+                    variant="form"
                   />
-                  <a-button
-                    size="large"
-                    class="path-button"
-                    :disabled="isSaving"
-                    @click="selectRootPath"
-                  >
-                    <template #icon>
-                      <FolderOpenOutlined />
-                    </template>
-                    {{ t('edit.pickDirectory') }}
-                  </a-button>
-                </a-input-group>
+                </template>
+                <PathPickerField
+                  v-model="formData.path"
+                  mode="folder"
+                  :placeholder="t('core.edit.bettergiPickExeDirPlaceholder')"
+                  :pick-label="t('core.edit.pickDirectory')"
+                  :disabled="isSaving"
+                  @pick="selectRootPath"
+                />
               </a-form-item>
             </a-col>
           </a-row>
         </div>
 
+        <BetterGIProgramUpdateSettings
+          v-model:update="bettergiConfig.Update"
+          :ready="!pageLoading && !isSaving"
+          @save="(key, value) => handleChange('Update', key, value)"
+        />
+
         <div class="form-section">
           <div class="section-header">
-            <h3>{{ t('edit.gameConfiguration') }}</h3>
+            <h3>{{ t('core.edit.gameConfiguration') }}</h3>
           </div>
           <a-row :gutter="24">
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.controller') }}
-                    <a-tooltip :title="t('edit.bettergiControllerHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.controller')"
+                    :hint="t('core.edit.bettergiControllerHint')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="bettergiConfig.Game.Controller"
@@ -98,13 +89,13 @@
                   @change="handleChange('Game', 'Controller', bettergiConfig.Game.Controller)"
                 >
                   <a-select-option value="电脑端-前台">
-                    {{ t('edit.bettergiControllerForeground') }}
+                    {{ t('core.edit.bettergiControllerForeground') }}
                   </a-select-option>
                   <a-select-option value="电脑端-云原神" disabled>
-                    {{ t('edit.bettergiControllerCloud') }}
+                    {{ t('core.edit.bettergiControllerCloud') }}
                   </a-select-option>
                   <a-select-option value="电脑端-桌面分身" disabled>
-                    {{ t('edit.bettergiControllerDesktopClone') }}
+                    {{ t('core.edit.bettergiControllerDesktopClone') }}
                   </a-select-option>
                 </a-select>
               </a-form-item>
@@ -112,12 +103,11 @@
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.bettergiCloseGameOnFinish') }}
-                    <a-tooltip :title="t('edit.bettergiCloseGameOnFinishHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.bettergiCloseGameOnFinish')"
+                    :hint="t('core.edit.bettergiCloseGameOnFinishHint')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="bettergiConfig.Game.CloseOnFinish"
@@ -125,8 +115,8 @@
                   style="width: 100%"
                   @change="handleChange('Game', 'CloseOnFinish', bettergiConfig.Game.CloseOnFinish)"
                 >
-                  <a-select-option :value="true">{{ t('edit.yes') }}</a-select-option>
-                  <a-select-option :value="false">{{ t('edit.no') }}</a-select-option>
+                  <a-select-option :value="true">{{ t('core.edit.yes') }}</a-select-option>
+                  <a-select-option :value="false">{{ t('core.edit.no') }}</a-select-option>
                 </a-select>
               </a-form-item>
             </a-col>
@@ -136,12 +126,11 @@
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.genshinUpdateAuto') }}
-                    <a-tooltip :title="t('edit.genshinUpdateAutoHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.genshinUpdateAuto')"
+                    :hint="t('core.edit.genshinUpdateAutoHint')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="bettergiConfig.Game.IfAutoUpdate"
@@ -149,20 +138,19 @@
                   style="width: 100%"
                   @change="handleChange('Game', 'IfAutoUpdate', bettergiConfig.Game.IfAutoUpdate)"
                 >
-                  <a-select-option :value="true">{{ t('edit.yes') }}</a-select-option>
-                  <a-select-option :value="false">{{ t('edit.no') }}</a-select-option>
+                  <a-select-option :value="true">{{ t('core.edit.yes') }}</a-select-option>
+                  <a-select-option :value="false">{{ t('core.edit.no') }}</a-select-option>
                 </a-select>
               </a-form-item>
             </a-col>
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.bettergiAccountSwitchMethod') }}
-                    <a-tooltip :title="t('edit.bettergiAccountSwitchMethodHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.bettergiAccountSwitchMethod')"
+                    :hint="t('core.edit.bettergiAccountSwitchMethodHint')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="bettergiConfig.Run.AccountSwitchMethod"
@@ -171,13 +159,13 @@
                   @change="handleAccountSwitchMethodChange"
                 >
                   <a-select-option value="BGI">
-                    {{ t('edit.bettergiAccountSwitchMethodBgi') }}
+                    {{ t('core.edit.bettergiAccountSwitchMethodBgi') }}
                   </a-select-option>
                   <a-select-option value="MAS">
-                    {{ t('edit.bettergiAccountSwitchMethodMas') }}
+                    {{ t('core.edit.bettergiAccountSwitchMethodMas') }}
                   </a-select-option>
                 </a-select>
-                <span class="control-hint">{{ t('edit.accountSwitch16x9Only') }}</span>
+                <span class="control-hint">{{ t('core.edit.accountSwitch16x9Only') }}</span>
               </a-form-item>
             </a-col>
           </a-row>
@@ -185,74 +173,17 @@
 
         <div class="form-section">
           <div class="section-header">
-            <h3>{{ t('edit.runConfiguration') }}</h3>
+            <h3>{{ t('core.edit.runConfiguration') }}</h3>
           </div>
-          <ScriptHardTimeoutField
-            v-model:value="bettergiConfig.Run.HardTimeLimit"
-            @save="handleChange('Run', 'HardTimeLimit', bettergiConfig.Run.HardTimeLimit)"
+          <ScriptRunLimitsSection
+            v-model:hard-time-limit="bettergiConfig.Run.HardTimeLimit"
+            v-model:daily-limit="bettergiConfig.Run.ProxyTimesLimit"
+            v-model:retry-limit="bettergiConfig.Run.RunTimesLimit"
+            v-model:timeout="bettergiConfig.Run.RunTimeLimit"
+            :retry-hint="t('core.edit.bettergiRetryLimitHint')"
+            :timeout-hint="t('core.edit.bettergiRunTimeoutHint')"
+            @save="key => handleChange('Run', key, bettergiConfig.Run[key])"
           />
-          <a-row :gutter="24">
-            <a-col :span="8">
-              <a-form-item>
-                <template #label>
-                  <span class="form-label">
-                    {{ t('edit.runsPerDay') }}
-                    <a-tooltip :title="t('edit.k0MeansNoLimit')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-number
-                  v-model:value="bettergiConfig.Run.ProxyTimesLimit"
-                  :min="0"
-                  :max="9999"
-                  size="large"
-                  style="width: 100%"
-                  @blur="handleChange('Run', 'ProxyTimesLimit', bettergiConfig.Run.ProxyTimesLimit)"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :span="8">
-              <a-form-item>
-                <template #label>
-                  <span class="form-label">
-                    {{ t('edit.retryLimit2') }}
-                    <a-tooltip :title="t('edit.bettergiRetryLimitHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-number
-                  v-model:value="bettergiConfig.Run.RunTimesLimit"
-                  :min="1"
-                  :max="9999"
-                  size="large"
-                  style="width: 100%"
-                  @blur="handleChange('Run', 'RunTimesLimit', bettergiConfig.Run.RunTimesLimit)"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :span="8">
-              <a-form-item>
-                <template #label>
-                  <span class="form-label">
-                    {{ t('edit.runTimeoutMinutes') }}
-                    <a-tooltip :title="t('edit.bettergiRunTimeoutHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-number
-                  v-model:value="bettergiConfig.Run.RunTimeLimit"
-                  :min="1"
-                  :max="9999"
-                  size="large"
-                  style="width: 100%"
-                  @blur="handleChange('Run', 'RunTimeLimit', bettergiConfig.Run.RunTimeLimit)"
-                />
-              </a-form-item>
-            </a-col>
-          </a-row>
         </div>
       </a-form>
     </a-card>
@@ -260,15 +191,18 @@
 </template>
 
 <script setup lang="ts">
-import ScriptHardTimeoutField from '@/views/EditView/Script/components/ScriptHardTimeoutField.vue'
+import BetterGIProgramUpdateSettings from './components/BetterGIProgramUpdateSettings.vue'
+import type { BetterGIConfig_Update } from '@/api'
+import ScriptRunLimitsSection from './components/ScriptRunLimitsSection.vue'
+import FieldLabelWithHint from '@/components/FieldLabelWithHint.vue'
 import ConfigLockPanel from '@/components/ConfigLockPanel.vue'
 import ScriptEditHeader from '@/components/ScriptEditHeader.vue'
+import PathPickerField from '@/components/PathPickerField.vue'
 import { MAS_DOC_URLS } from '@/utils/openExternal'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { message, Modal } from 'ant-design-vue'
-import { FolderOpenOutlined, QuestionCircleOutlined } from '@ant-design/icons-vue'
 import { useScriptApi } from '@/composables/useScriptApi'
 import { useScriptSaveMutation } from '@/composables/useScriptSaveMutation'
 
@@ -315,6 +249,7 @@ interface BetterGIScriptConfigForm {
   Info: BetterGIInfoForm
   Run: BetterGIRunForm
   Game: BetterGIGameForm
+  Update: BetterGIConfig_Update
 }
 
 const formData = reactive({
@@ -329,6 +264,7 @@ const formData = reactive({
 
 const bettergiConfig = reactive<BetterGIScriptConfigForm>({
   Info: { Name: '', RootPath: '.' },
+  Update: { TakeoverEnabled: false, Channel: 'stable', MirrorChyanCDK: '' },
   Run: {
     HardTimeLimit: 120,
     ProxyTimesLimit: 0,
@@ -345,8 +281,8 @@ const bettergiConfig = reactive<BetterGIScriptConfigForm>({
 })
 
 const rules = computed(() => ({
-  name: [{ required: true, message: t('edit.enterScriptName'), trigger: 'blur' }],
-  path: [{ required: true, message: t('edit.bettergiPathRequired'), trigger: 'blur' }],
+  name: [{ required: true, message: t('core.edit.enterScriptName'), trigger: 'blur' }],
+  path: [{ required: true, message: t('core.edit.bettergiPathRequired'), trigger: 'blur' }],
 }))
 
 const handleCancel = () => router.push('/scripts')
@@ -359,7 +295,7 @@ const handleAccountSwitchMethodChange = async (
 
 const applyRootPathDefaults = async (rootPath: string) => {
   if (!rootPath || rootPath === '.') {
-    message.warning(t('edit.pickScriptRootDirectory'))
+    message.warning(t('core.edit.pickScriptRootDirectory'))
     return false
   }
   const norm = rootPath.replace(/\\/g, '/').replace(/\/+$/g, '')
@@ -372,7 +308,7 @@ const applyRootPathDefaults = async (rootPath: string) => {
         Info: { RootPath: norm },
       })
       if (success) {
-        message.success(t('edit.bettergiRootPathSaved'))
+        message.success(t('core.edit.bettergiRootPathSaved'))
         return true
       }
       bettergiConfig.Info.RootPath = previousPath
@@ -390,12 +326,12 @@ const loadScript = async () => {
   try {
     const detail = await getScript(scriptId)
     if (!detail) {
-      if (!scriptApiError.value) message.error(t('edit.scriptDoesNotExist'))
+      if (!scriptApiError.value) message.error(t('core.edit.scriptDoesNotExist'))
       handleCancel()
       return
     }
     if (detail.type !== 'BetterGI') {
-      message.error(t('edit.bettergiNotBettergiScript'))
+      message.error(t('core.edit.bettergiNotBettergiScript'))
       handleCancel()
       return
     }
@@ -404,8 +340,9 @@ const loadScript = async () => {
     Object.assign(bettergiConfig.Info, config.Info || {})
     Object.assign(bettergiConfig.Run, config.Run || {})
     Object.assign(bettergiConfig.Game, config.Game || {})
+    Object.assign(bettergiConfig.Update, config.Update || {})
   } catch {
-    if (!scriptApiError.value) message.error(t('edit.couldNotLoadScript'))
+    if (!scriptApiError.value) message.error(t('core.edit.couldNotLoadScript'))
   } finally {
     isInitializing.value = false
     pageLoading.value = false
@@ -420,9 +357,9 @@ const selectRootPath = async () => {
   const exists = await window.electronAPI.fileExists(exePath)
   if (!exists) {
     Modal.error({
-      title: t('edit.bettergiInvalidDirectory'),
-      content: t('edit.bettergiExeNotFound', { p0: BGI_EXE_NAME }),
-      okText: t('edit.gotIt'),
+      title: t('core.edit.bettergiInvalidDirectory'),
+      content: t('core.edit.bettergiExeNotFound', { p0: BGI_EXE_NAME }),
+      okText: t('core.edit.gotIt'),
     })
     return
   }
@@ -438,25 +375,5 @@ onMounted(loadScript)
 <style scoped>
 .section-header {
   border-bottom: 1px solid var(--ant-color-border-secondary);
-}
-
-.control-hint {
-  display: block;
-  margin-top: 4px;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--ant-color-text-tertiary);
-}
-
-.path-input-group {
-  border: 1px solid var(--ant-color-border);
-}
-
-.path-input {
-  min-width: 0;
-}
-
-.path-button {
-  flex-shrink: 0;
 }
 </style>

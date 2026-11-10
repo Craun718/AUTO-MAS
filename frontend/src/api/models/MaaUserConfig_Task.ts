@@ -24,6 +24,10 @@ export type MaaUserConfig_Task = {
      */
     CultivateAutoRaise?: (boolean | null);
     /**
+     * 是否托管全部已有干员，按森空岛练度补充精二与技能七级目标
+     */
+    CultivateAllOwned?: (boolean | null);
+    /**
      * 活动期间是否跳过养成计划
      */
     CultivateSkipDuringActivity?: (boolean | null);
@@ -31,6 +35,10 @@ export type MaaUserConfig_Task = {
      * 资源收集期是否跳过养成计划
      */
     CultivateSkipDuringResourceCollection?: (boolean | null);
+    /**
+     * 预计材料时间是否计入月卡每日额外 80 理智，仅用于估算
+     */
+    CultivateMonthlyCard?: (boolean | null);
     /**
      * 森空岛绑定：签到账号组 UUID（凭据引用，凭据本体只存签到域）
      */
@@ -40,17 +48,41 @@ export type MaaUserConfig_Task = {
      */
     CultivateSklandUid?: (string | null);
     /**
+     * 普通库存保持每条计划使用理智药数量；留空沿用 MAA 配置
+     */
+    DepotMaintainMedicineNumb?: (number | null);
+    /**
+     * 普通库存保持每条计划使用源石数量；留空沿用 MAA 配置
+     */
+    DepotMaintainStoneNumb?: (number | null);
+    /**
+     * 干员养成每条计划使用理智药数量；留空沿用 MAA 配置
+     */
+    CultivateMedicineNumb?: (number | null);
+    /**
+     * 干员养成每条计划使用源石数量；留空沿用 MAA 配置
+     */
+    CultivateStoneNumb?: (number | null);
+    /**
      * 干员养成目标
      */
     CultivateTargets?: (string | null);
     /**
-     * 库存保持计划（快速配置面板维护；MAA 侧同名 PlanList 为透传载体）
+     * 库存保持计划（覆写常规配置面板维护；MAA 侧同名 PlanList 为透传载体）
      */
     DepotMaintainPlans?: (string | null);
     /**
      * 活动库存保持计划，保存材料关序号及目标库存，运行时解析当前活动
      */
     EventDepotMaintainPlans?: (string | null);
+    /**
+     * 活动库存保持每条计划使用理智药数量；留空沿用 MAA 配置
+     */
+    EventDepotMaintainMedicineNumb?: (number | null);
+    /**
+     * 活动库存保持每条计划使用源石数量；留空沿用 MAA 配置
+     */
+    EventDepotMaintainStoneNumb?: (number | null);
     /**
      * 活动期间是否优先刷活动关
      */

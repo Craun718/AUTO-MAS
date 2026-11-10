@@ -2,8 +2,8 @@
   <div v-if="showManagedTaskConfig" class="task-config-section">
     <div class="task-editor-layout">
       <div class="task-list-column">
-        <div class="column-header">{{ t('edit.maaEndTaskGroups') }}</div>
-        <div class="task-group-list" :aria-label="t('edit.maaEndTaskGroups')" role="group">
+        <div class="column-header">{{ t('core.edit.maaEndTaskGroups') }}</div>
+        <div class="task-group-list" :aria-label="t('core.edit.maaEndTaskGroups')" role="group">
           <button
             v-for="group in visibleTaskGroups"
             :key="group.key"
@@ -23,39 +23,46 @@
       <div class="task-option-column">
         <div class="column-header">
           <span>{{ selectedGroup.label }}</span>
-          <a-tooltip :title="t('edit.maaEndEnableGroup')">
+          <a-tooltip :title="t('core.edit.maaEndEnableGroup')">
             <a-switch
               v-if="selectedGroup.tasks.length > 1"
               size="small"
               :checked="isGroupEnabled(selectedGroup)"
               :disabled="controlsDisabled"
-              :aria-label="`${taskLabel(selectedGroup.label)} ${t('edit.maaEndEnableGroup')}`"
+              :aria-label="`${taskLabel(selectedGroup.label)} ${t('core.edit.maaEndEnableGroup')}`"
               @change="handleGroupSwitchChange(selectedGroup, $event)"
             />
           </a-tooltip>
         </div>
         <div class="task-option-panel">
-          <button
+          <label
             v-for="task in selectedGroup.tasks"
             :key="task.name"
-            type="button"
-            role="switch"
             class="task-row"
-            :class="{ 'task-row-skipped': !isTaskEnabled(task.name) }"
-            :aria-label="taskLabel(task.label)"
-            :aria-checked="isTaskEnabled(task.name)"
-            :disabled="controlsDisabled"
-            @click="handleTaskSwitchChange(task.name)"
+            :class="{
+              'task-row-skipped': !isTaskEnabled(task.name),
+              'task-row-disabled': controlsDisabled,
+            }"
           >
             <span class="task-title">{{ task.label }}</span>
             <a-tooltip
-              :title="t(isTaskEnabled(task.name) ? 'edit.queueTaskRuns' : 'edit.queueTaskSkipped')"
+              :title="
+                t(
+                  isTaskEnabled(task.name)
+                    ? 'core.edit.queueTaskRuns'
+                    : 'core.edit.queueTaskSkipped'
+                )
+              "
             >
-              <span class="task-lamp-area" aria-hidden="true">
-                <span class="task-lamp" />
-              </span>
+              <a-switch
+                size="small"
+                :checked="isTaskEnabled(task.name)"
+                :aria-label="taskLabel(task.label)"
+                :disabled="controlsDisabled"
+                @change="handleTaskSwitchChange(task.name)"
+              />
             </a-tooltip>
-          </button>
+          </label>
         </div>
       </div>
     </div>
@@ -222,7 +229,7 @@ const taskLabel = (label: string) => label.slice(label.indexOf(' ') + 1)
   border-radius: 8px;
 }
 .task-group-row:hover,
-.task-row:hover:not(:disabled) {
+.task-row:hover:not(.task-row-disabled) {
   background: var(--ant-color-fill-quaternary);
 }
 .task-group-selected,
@@ -242,30 +249,20 @@ const taskLabel = (label: string) => label.slice(label.indexOf(' ') + 1)
 .task-row-skipped .task-title {
   color: var(--ant-color-text-tertiary);
 }
-.task-row:disabled {
+.task-row-disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
 .task-group-row:focus-visible,
-.task-row:focus-visible {
+.task-row:focus-within {
   outline: 2px solid var(--ant-color-primary);
   outline-offset: -2px;
-}
-.task-lamp-area {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
 }
 .task-lamp {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--ant-color-success);
-}
-.task-row-skipped .task-lamp {
-  background: var(--ant-color-fill-secondary);
 }
 @container (max-width: 1200px) {
   .task-option-panel {

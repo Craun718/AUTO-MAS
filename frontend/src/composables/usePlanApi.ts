@@ -23,8 +23,8 @@ export function usePlanApi() {
   const loading = ref(false)
 
   // 获取所有计划
-  const getPlans = async (planId?: string) => {
-    loading.value = true
+  const getPlans = async (planId?: string, options?: { silent?: boolean }) => {
+    if (!options?.silent) loading.value = true
     try {
       const params: PlanGetIn = planId ? { planId } : {}
       const response = await Service.getPlanApiPlanGetPost(params)
@@ -33,17 +33,19 @@ export function usePlanApi() {
       }
       return response
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error)
-      logger.error(`获取计划失败: ${errorMsg}`)
-      message.error(t('misc.couldNotLoadPlan'))
+      if (!options?.silent) {
+        const errorMsg = error instanceof Error ? error.message : String(error)
+        logger.error(`获取计划失败: ${errorMsg}`)
+        message.error(t('core.misc.couldNotLoadPlan'))
+      }
       throw error
     } finally {
-      loading.value = false
+      if (!options?.silent) loading.value = false
     }
   }
 
   // 创建计划
-  const createPlan = async (type: PlanConfigType) => {
+  const createPlan = async (type: PlanConfigType, owner?: { scriptId: string }) => {
     const operation = beginAnalyticsOperation('plan_manage_finished')
     const dimensions = {
       action: 'create' as const,
@@ -54,10 +56,10 @@ export function usePlanApi() {
     try {
       const createType = getPlanCreateType(type)
       if (!createType) {
-        throw new Error(t('misc.unsupportedPlanTypeP0', { p0: type }))
+        throw new Error(t('core.misc.unsupportedPlanTypeP0', { p0: type }))
       }
 
-      const params: PlanCreateIn = { type: createType }
+      const params: PlanCreateIn = { type: createType, ...owner }
       const response = await Service.addPlanApiPlanAddPost(params)
       operation.finish({
         ...dimensions,
@@ -74,7 +76,7 @@ export function usePlanApi() {
       operation.finish({ ...dimensions, outcome: 'failure' })
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`创建计划失败: ${errorMsg}`)
-      message.error(t('misc.couldNotCreatePlan'))
+      message.error(t('core.misc.couldNotCreatePlan'))
       throw error
     } finally {
       loading.value = false
@@ -112,7 +114,7 @@ export function usePlanApi() {
 
       const response = await Service.updatePlanApiPlanUpdatePost(params)
       if (response.code !== 200) {
-        throw new Error(response.message || t('misc.couldNotUpdatePlan'))
+        throw new Error(response.message || t('core.misc.couldNotUpdatePlan'))
       }
       operation?.finish({ ...dimensions, outcome: 'success' })
       editOperation?.finish({ ...editProps, outcome: 'success' })
@@ -122,7 +124,7 @@ export function usePlanApi() {
       editOperation?.finish({ ...editProps, outcome: 'failure' })
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`更新计划失败: ${errorMsg}`)
-      message.error(t('misc.couldNotUpdatePlan'))
+      message.error(t('core.misc.couldNotUpdatePlan'))
       throw error
     } finally {
       loading.value = false
@@ -153,7 +155,7 @@ export function usePlanApi() {
       operation.finish({ ...dimensions, outcome: 'failure' })
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`删除计划失败: ${errorMsg}`)
-      message.error(t('misc.couldNotDeletePlan'))
+      message.error(t('core.misc.couldNotDeletePlan'))
       throw error
     } finally {
       loading.value = false
@@ -185,7 +187,7 @@ export function usePlanApi() {
       operation.finish({ ...dimensions, outcome: 'failure' })
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`重新排序失败: ${errorMsg}`)
-      message.error(t('misc.couldNotReorder'))
+      message.error(t('core.misc.couldNotReorder'))
       throw error
     } finally {
       loading.value = false
@@ -200,4 +202,11 @@ export function usePlanApi() {
     deletePlan,
     reorderPlans,
   }
+}
+
+export async function readUniversalPlanState(planId: string): Promise<string[]> {
+  const response = await Service.getUniversalPlanStateApiPlanUniversalStatePost({ planId })
+  if (response.code !== 200)
+    throw new Error(response.message || t('core.plan.universal.stateFailed'))
+  return response.configuredDays ?? []
 }

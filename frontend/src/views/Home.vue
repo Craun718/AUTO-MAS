@@ -1,9 +1,7 @@
 <template>
   <div class="home-page">
-    <div class="home-header">
-      <div>
-        <a-typography-title :level="2" class="home-title">{{ greeting }}</a-typography-title>
-      </div>
+    <div class="home-header app-page-header">
+      <h1 class="home-title app-page-title">{{ greeting }}</h1>
 
       <div class="header-actions">
         <a-button
@@ -14,7 +12,7 @@
           <template #icon>
             <EditOutlined />
           </template>
-          {{ t('home.editLayout') }}
+          {{ t('core.home.editLayout') }}
         </a-button>
         <a-button
           type="primary"
@@ -26,7 +24,7 @@
           <template #icon>
             <BellOutlined />
           </template>
-          {{ t('home.viewNotice') }}
+          {{ t('core.home.viewNotice') }}
         </a-button>
       </div>
     </div>
@@ -140,6 +138,7 @@ import { useHomeOverview } from '@/views/home/useHomeOverview'
 import { useHomeQuickStart } from '@/views/home/useHomeQuickStart'
 import { usePerformanceStore } from '@/stores/performance'
 import { useHomeSatelliteStore } from '@/stores/homeSatellite'
+import { scheduleMcpAfterPaint } from '@/composables/useMcpApi'
 
 defineOptions({
   name: 'HomeView',
@@ -202,6 +201,14 @@ const {
 
 const { t } = useI18n()
 
+watch(
+  layoutReady,
+  ready => {
+    if (ready) scheduleMcpAfterPaint()
+  },
+  { flush: 'post' }
+)
+
 const activities = useHomeActivities({
   visibleKeys: visibleActivityKeys,
   resources: resourceData,
@@ -220,15 +227,15 @@ for (const [moduleKey, source] of activities.sources) {
 const greeting = computed(() => {
   const hour = new Date().getHours()
   if (hour >= 5 && hour < 11) {
-    return t('home.greeting.morning')
+    return t('core.home.greeting.morning')
   } else if (hour >= 11 && hour < 14) {
-    return t('home.greeting.noon')
+    return t('core.home.greeting.noon')
   } else if (hour >= 14 && hour < 18) {
-    return t('home.greeting.afternoon')
+    return t('core.home.greeting.afternoon')
   } else if (hour >= 18 && hour < 23) {
-    return t('home.greeting.evening')
+    return t('core.home.greeting.evening')
   } else {
-    return t('home.greeting.night')
+    return t('core.home.greeting.night')
   }
 })
 
@@ -266,27 +273,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.home-page {
-  max-width: 1600px;
-  margin: 0 auto;
-}
-
-.home-header {
-  margin-bottom: 24px;
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 24px;
-}
-
-.home-title {
-  margin: 0 0 4px;
-  color: var(--ant-color-text);
-  font-size: 24px;
-  font-weight: 600;
-  letter-spacing: 0;
-}
-
 .header-actions {
   display: flex;
   align-items: center;
@@ -306,7 +292,7 @@ onMounted(async () => {
 .home-content {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: var(--app-page-content-gap);
 }
 
 .satellite-animation-section {
@@ -323,7 +309,6 @@ onMounted(async () => {
 @media (max-width: 800px) {
   .home-header {
     flex-direction: column;
-    gap: 16px;
     align-items: stretch;
   }
 

@@ -23,8 +23,9 @@ const script = [
 ]
 const runtime = ['off', 'managed', 'development', 'unknown']
 const updateSource = ['cnb', 'github', 'mirrorchyan', 'autosite', 'unknown']
-const mode = ['AutoProxy', 'ScriptConfig', 'Update', 'CycleRun', 'unknown']
+const mode = ['AutoProxy', 'ScriptConfig', 'ScriptView', 'Update', 'CycleRun', 'unknown']
 const screens = [
+  'tools',
   'initialization',
   'home',
   'scripts',
@@ -47,7 +48,7 @@ const screens = [
 const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
   ...featureAnalyticsSchemas,
   app_started: {
-    launch_kind: ['manual', 'auto_start', 'unknown'],
+    launch_kind: ['manual', 'auto_start', 'scheduled_wakeup', 'unknown'],
     runtime_mode: runtime,
     release_channel: ['stable', 'beta', 'unknown'],
   },
@@ -57,7 +58,7 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
     runtime_mode: runtime,
     duration_bucket: duration,
   },
-  initialization_stage_finished: {
+  initialization_stage_finished_v2: {
     stage: [
       'runtime_binary',
       'bootstrap',
@@ -69,7 +70,7 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
       'unknown',
     ],
     runtime_mode: runtime,
-    outcome: ['success', 'failure'],
+    outcome: ['success', 'failure', 'cancelled'],
     known_code: [
       'none',
       'unknown',
@@ -121,8 +122,17 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
   },
   notification_binding_finished: {
     channel_kind: ['openclaw_qq'],
-    action: ['bind', 'rebind', 'unbind'],
-    outcome: ['connected', 'unbound', 'failure', 'expired', 'cancelled', 'replaced', 'unmounted'],
+    action: ['bind', 'rebind', 'unbind', 'manual_bind'],
+    outcome: [
+      'connected',
+      'saved',
+      'unbound',
+      'failure',
+      'expired',
+      'cancelled',
+      'replaced',
+      'unmounted',
+    ],
     duration_bucket: duration,
   },
   webhook_test_finished: {
@@ -135,12 +145,13 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
     runtime_mode: runtime,
     duration_bucket: duration,
   },
-  initialization_finished: {
-    outcome: ['success', 'failure', 'skipped', 'unconfirmed'],
+  initialization_finished_v2: {
+    outcome: ['success', 'failure', 'cancelled', 'skipped', 'unconfirmed'],
     flow_kind: ['first-run', 'update', 'startup', 'skip'],
     runtime_mode: runtime,
     failed_stage: [
       'none',
+      'runtime_binary',
       'python',
       'pip',
       'git',
@@ -217,7 +228,17 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
   },
   queue_schedule_changed: {
     schedule_kind: ['fixed_time', 'interval', 'queue_time', 'cycle', 'startup', 'unknown'],
-    action: ['enable', 'disable', 'mode', 'interval', 'time', 'days', 'run_once', 'configure'],
+    action: [
+      'enable',
+      'disable',
+      'mode',
+      'interval',
+      'time',
+      'days',
+      'run_once',
+      'reset',
+      'configure',
+    ],
     outcome: ['success', 'failure'],
     duration_bucket: duration,
   },
@@ -228,6 +249,7 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
       'MaaEndPlanConfig',
       'BAAHPlanConfig',
       'MSSPlanConfig',
+      'UniversalPlanConfig',
       'multi',
       'unknown',
     ],
@@ -243,6 +265,7 @@ const schemas: Record<AnalyticsEventName, Record<string, readonly string[]>> = {
     mode: ['AutoProxy', 'CycleRun'],
     script_type: script,
     outcome: ['success', 'failed', 'skipped', 'no_user', 'incomplete', 'error', 'cancelled'],
+    partial_failure: ['yes', 'no', 'unknown'],
     duration_bucket: duration,
   },
   native_config_action_finished: {
@@ -328,7 +351,7 @@ export function validateAnalyticsEvent(value: unknown, renderer: boolean): Analy
     [
       'app_started',
       'backend_start_finished',
-      'initialization_stage_finished',
+      'initialization_stage_finished_v2',
       ...mainOnlyFeatureEvents,
     ].includes(value.name)
   )

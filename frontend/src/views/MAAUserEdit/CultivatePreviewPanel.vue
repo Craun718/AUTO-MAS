@@ -1,20 +1,13 @@
 <template>
   <div class="cultivate-preview" :aria-busy="loading">
-    <!-- 面板头：理智合计是侧栏的关键数字（tooltip 说明估算口径） -->
+    <!-- 理智合计与材料时间统一展示在页面总览。 -->
     <div class="preview-head">
-      <span class="preview-title">{{ t('edit.maaCultivatePreviewTitle') }}</span>
-      <span
-        class="preview-total"
-        :title="t('edit.maaCultivatePreviewSanityTotal')"
-        role="status"
-        :aria-label="loading ? t('edit.maaCultivatePreviewComputing') : undefined"
-      >
-        <template v-if="preview?.totalExpectedSanity != null">
-          ≈ {{ preview.totalExpectedSanity }} {{ t('edit.maaCultivateSanityUnit') }}
-        </template>
-        <template v-else>—</template>
-      </span>
-      <a-spin v-if="loading" size="small" />
+      <span class="preview-title">{{ t('core.edit.maaCultivatePreviewTitle') }}</span>
+      <a-spin
+        v-if="loading"
+        size="small"
+        :aria-label="t('core.edit.maaCultivatePreviewComputing')"
+      />
     </div>
     <a-tabs default-active-key="stages" size="small">
       <a-tab-pane
@@ -23,8 +16,8 @@
         :tab="
           t(
             tab === 'stages'
-              ? 'edit.maaCultivatePreviewStageHeading'
-              : 'edit.maaCultivatePreviewDemandHeading'
+              ? 'core.edit.maaCultivatePreviewStageHeading'
+              : 'core.edit.maaCultivatePreviewDemandHeading'
           )
         "
       >
@@ -37,7 +30,7 @@
           class="cultivate-alert"
         />
         <div v-if="unobtainableText" class="preview-unobtainable">
-          {{ t('edit.maaCultivatePreviewUnobtainable') }}：{{ unobtainableText }}
+          {{ t('core.edit.maaCultivatePreviewUnobtainable') }}：{{ unobtainableText }}
         </div>
         <template v-if="preview && tab === 'stages'">
           <!-- 刷取计划四列：材料名称 → 关卡 → 数量 → 理智（固定列宽对齐） -->
@@ -54,7 +47,7 @@
             <template v-if="entry.expectedSanity != null">
               <span class="preview-sanity-sym">≈</span>
               <span class="preview-sanity">
-                {{ entry.expectedSanity }} {{ t('edit.maaCultivateSanityUnit') }}
+                {{ entry.expectedSanity }} {{ t('core.edit.maaCultivateSanityUnit') }}
               </span>
             </template>
             <template v-else>
@@ -62,9 +55,11 @@
               <span class="preview-sanity" />
             </template>
           </div>
-          <div v-if="!preview.stages.length" class="preview-empty">
-            {{ t('edit.maaCultivatePreviewNone') }}
-          </div>
+          <NoData
+            v-if="!preview.stages.length"
+            class="preview-empty"
+            :description="t('core.edit.maaCultivatePreviewNone')"
+          />
         </template>
         <template v-else-if="preview">
           <div v-for="item in preview.demands" :key="`d-${item.itemId}`" class="preview-line">
@@ -73,9 +68,11 @@
             </span>
             <span class="preview-count">× {{ item.count }}</span>
           </div>
-          <div v-if="!preview.demands.length" class="preview-empty">
-            {{ t('edit.maaCultivatePreviewDemandNone') }}
-          </div>
+          <NoData
+            v-if="!preview.demands.length"
+            class="preview-empty"
+            :description="t('core.edit.maaCultivatePreviewDemandNone')"
+          />
         </template>
       </a-tab-pane>
     </a-tabs>
@@ -111,12 +108,12 @@ const itemName = (itemId: string) => itemLabelById.value.get(itemId) ?? itemId
 const availabilityNotice = computed(() => {
   if (!props.preview) return ''
   const missing: string[] = []
-  if (!props.preview.hasProgression) missing.push(t('edit.maaCultivateMissingProgression'))
-  if (!props.preview.hasInventory) missing.push(t('edit.maaCultivateMissingInventory'))
+  if (!props.preview.hasProgression) missing.push(t('core.edit.maaCultivateMissingProgression'))
+  if (!props.preview.hasInventory) missing.push(t('core.edit.maaCultivateMissingInventory'))
   if (!missing.length) return ''
-  return `${t('edit.maaCultivateEstimatePrefix')}${missing.join(
-    t('edit.maaCultivateEstimateJoin')
-  )}${t('edit.maaCultivateEstimateSuffix')}`
+  return `${t('core.edit.maaCultivateEstimatePrefix')}${missing.join(
+    t('core.edit.maaCultivateEstimateJoin')
+  )}${t('core.edit.maaCultivateEstimateSuffix')}`
 })
 </script>
 
@@ -145,22 +142,9 @@ const availabilityNotice = computed(() => {
   color: var(--ant-color-text);
 }
 
-.preview-total {
-  flex: 1;
-  min-width: 0;
-  text-align: right;
-  font-size: 18px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--ant-color-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: help;
-}
-
 .preview-head .ant-spin {
   align-self: center;
+  margin-left: auto;
 }
 
 .preview-line {

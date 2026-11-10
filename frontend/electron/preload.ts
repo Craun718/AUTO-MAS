@@ -1,5 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
+
 import type { RendererAnalyticsEvent } from '../src/types/analytics'
+import type { FrontendCloseRequest } from '../src/types/appLifecycle'
 import type { AppearanceCategory } from '../src/types/mascotPack'
 import type {
   DesktopMascotColors,
@@ -10,6 +12,16 @@ import type {
   DesktopMascotTaskAction,
   DesktopMascotTaskMenu,
 } from '../src/types/desktopMascot'
+
+// 环境在页面执行前可用；沙箱 preload 只读取主进程传入的启动参数。
+contextBridge.exposeInMainWorld(
+  'appEnvironment',
+  process.argv.includes('--auto-mas-environment=production') ? 'production' : 'development'
+)
+contextBridge.exposeInMainWorld(
+  'backendOwnership',
+  process.argv.includes('--auto-mas-backend-ownership=external') ? 'external' : 'owned'
+)
 
 window.addEventListener('DOMContentLoaded', () => {
   // 预加载脚本已加载
@@ -23,9 +35,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ipcRenderer.send('analytics:event', context, event),
   },
   isMacOS: process.platform === 'darwin',
+  installFluxdown: (mirror: string) => ipcRenderer.invoke('fluxdown:install', mirror),
   openDevTools: () => ipcRenderer.invoke('open-dev-tools'),
   selectFolder: () => ipcRenderer.invoke('select-folder'),
   selectFile: (filters?: unknown[]) => ipcRenderer.invoke('select-file', filters),
+  saveTextFile: (
+    defaultName: string,
+    content: string,
+    filters?: unknown[],
+    dialogOptions?: { dialogTitle?: string; buttonLabel?: string }
+  ) => ipcRenderer.invoke('save-text-file', defaultName, content, filters, dialogOptions),
   openUrl: (url: string) => ipcRenderer.invoke('open-url', url),
   discoverOkwwPath: () => ipcRenderer.invoke('okww-path-discovery:discover-okww'),
   discoverWutheringWavesPath: () =>
@@ -35,6 +54,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   windowMinimize: () => ipcRenderer.invoke('window-minimize'),
   windowMaximize: () => ipcRenderer.invoke('window-maximize'),
   windowClose: () => ipcRenderer.invoke('window-close'),
+  windowHideToTray: () => ipcRenderer.invoke('window-hide-to-tray'),
+  notifyRendererReady: () => ipcRenderer.send('renderer-ready'),
+  notifyNativeCloseHandlerReady: () => ipcRenderer.send('native-window-close-handler-ready'),
   windowIsMaximized: () => ipcRenderer.invoke('window-is-maximized'),
   onWindowMaximizedChange: (callback: (maximized: boolean) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, maximized: boolean) => callback(maximized)
@@ -42,6 +64,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('window-maximized-changed', listener)
   },
   windowFocus: () => ipcRenderer.invoke('window-focus'),
+  onNativeWindowCloseRequested: (callback: () => void) => {
+    const listener = () => callback()
+    ipcRenderer.on('native-window-close-requested', listener)
+    return () => ipcRenderer.removeListener('native-window-close-requested', listener)
+  },
   setDesktopMascotReady: (
     ready: boolean,
     labels?: DesktopMascotMenuLabels,
@@ -95,7 +122,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   powerWarningStart: () => ipcRenderer.invoke('power-warning:start'),
   powerWarningEnd: () => ipcRenderer.invoke('power-warning:end'),
   appQuit: () => ipcRenderer.invoke('app-quit'),
-  appObserveBackendClose: () => ipcRenderer.send('app-backend-close-observed'),
+  appObserveBackendClose: (request?: FrontendCloseRequest) =>
+    ipcRenderer.send('app-backend-close-observed', request),
   appWaitForQuitConfirmation: () => ipcRenderer.invoke('app-wait-for-quit-confirmation'),
   appPrepareQuit: () => ipcRenderer.invoke('app-prepare-quit'),
   appConfirmQuit: (token: number) => ipcRenderer.invoke('app-confirm-quit', token),
@@ -136,6 +164,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 初始化相关API
   checkCriticalFiles: () => ipcRenderer.invoke('check-critical-files'),
 
+  waitDesktopStartup: () => ipcRenderer.invoke('desktop-startup-wait'),
+  desktopStartupStatus: () => ipcRenderer.invoke('desktop-startup-status'),
+  cancelDesktopStartup: () => ipcRenderer.invoke('desktop-startup-cancel'),
+
   // 后端管理
   startBackend: () => ipcRenderer.invoke('backend-start'),
   stopBackend: () => ipcRenderer.invoke('backend-stop'),
@@ -151,9 +183,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setInitializedVersion: (version: string) =>
     ipcRenderer.invoke('set-initialized-version', version),
 
-  // Runtime 灰度开关：持久化设置 + 当前生效值与来源
+  // Runtime 当前生效模式与来源（只读）
   getRuntimeLaunchMode: () => ipcRenderer.invoke('get-runtime-launch-mode'),
-  setRuntimeLaunchMode: (mode: string) => ipcRenderer.invoke('set-runtime-launch-mode', mode),
 
   // 托盘设置实时更新
   updateTraySettings: (uiSettings: unknown) =>
@@ -162,18 +193,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 托盘自定义菜单项
   updateTrayConfig: (trayItems: unknown) => ipcRenderer.invoke('update-tray-config', trayItems),
 
-  // 托盘动作请求（由渲染进程统一处理：启动任务 / 退出 / 重启）
+  // 托盘动作请求（由渲染进程统一处理：启动任务 / 退出）
   onTrayActionRequest: (
-    callback: (request: {
-      action: 'quit' | 'restart' | 'startTask'
-      taskId?: string
-      label?: string
-    }) => void
+    callback: (request: { action: 'quit' | 'startTask'; taskId?: string; label?: string }) => void
   ) => {
     const listener = (
       _event: Electron.IpcRendererEvent,
       request: {
-        action: 'quit' | 'restart' | 'startTask'
+        action: 'quit' | 'startTask'
         taskId?: string
         label?: string
       }
@@ -302,18 +329,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 单步初始化API
   // rebuild 对应界面「重建环境」按钮，只在 Runtime 链路下有意义（走 repair / dependencies rebuild）
-  initMirrors: () => ipcRenderer.invoke('init-mirrors'),
-  installPython: (selectedMirror?: string, rebuild?: boolean) =>
-    ipcRenderer.invoke('install-python', selectedMirror, rebuild),
-  installPip: (selectedMirror?: string, rebuild?: boolean) =>
-    ipcRenderer.invoke('install-pip', selectedMirror, rebuild),
-  installGit: (selectedMirror?: string, rebuild?: boolean) =>
-    ipcRenderer.invoke('install-git', selectedMirror, rebuild),
-  pullRepository: (targetBranch?: string, selectedMirror?: string, rebuild?: boolean) =>
-    ipcRenderer.invoke('pull-repository', targetBranch, selectedMirror, rebuild),
-  installDependencies: (selectedMirror?: string, rebuild?: boolean) =>
-    ipcRenderer.invoke('install-dependencies', selectedMirror, rebuild),
-  getMirrors: (type: string) => ipcRenderer.invoke('get-mirrors', type),
+  installPython: (rebuild?: boolean) => ipcRenderer.invoke('install-python', rebuild),
+  pullRepository: (rebuild?: boolean) => ipcRenderer.invoke('pull-repository', rebuild),
+  installDependencies: (rebuild?: boolean) => ipcRenderer.invoke('install-dependencies', rebuild),
   getRuntimeInitContext: () => ipcRenderer.invoke('get-runtime-init-context'),
   checkRuntimeBinaryUpdate: () => ipcRenderer.invoke('check-runtime-binary-update'),
   updateRuntimeBinary: () => ipcRenderer.invoke('update-runtime-binary'),
@@ -327,12 +345,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // API 端点获取
   getApiEndpoint: (key: string) => ipcRenderer.invoke('get-api-endpoint', key),
 
-  // 完整初始化流程（Runtime 首次初始化与旧链路共用）
+  // Runtime 完整初始化流程
   initialize: (targetBranch?: string, startBackend?: boolean) =>
     ipcRenderer.invoke('initialize', targetBranch, startBackend),
 
   // 后端服务管理（startBackend/stopBackend 与 backendStart 两套命名都有渲染进程在用，先都保留）
-  backendStart: () => ipcRenderer.invoke('backend-start'),
+  backendStart: (retry?: boolean) => ipcRenderer.invoke('backend-start', retry),
   backendRestart: (reason?: 'manual' | 'recovery') => ipcRenderer.invoke('backend-restart', reason),
   backendStatus: () => ipcRenderer.invoke('backend-status'),
   checkRuntimeBackendUpdate: () => ipcRenderer.invoke('check-runtime-backend-update'),
@@ -347,42 +365,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   removeBackendUpdateProgressListener: () => {
     ipcRenderer.removeAllListeners('backend-update-progress')
-  },
-
-  // 监听单步进度
-  onPythonProgress: (callback: (progress: unknown) => void) => {
-    ipcRenderer.on('python-progress', (_, progress) => callback(progress))
-  },
-  removePythonProgressListener: () => {
-    ipcRenderer.removeAllListeners('python-progress')
-  },
-
-  onPipProgress: (callback: (progress: unknown) => void) => {
-    ipcRenderer.on('pip-progress', (_, progress) => callback(progress))
-  },
-  removePipProgressListener: () => {
-    ipcRenderer.removeAllListeners('pip-progress')
-  },
-
-  onGitProgress: (callback: (progress: unknown) => void) => {
-    ipcRenderer.on('git-progress', (_, progress) => callback(progress))
-  },
-  removeGitProgressListener: () => {
-    ipcRenderer.removeAllListeners('git-progress')
-  },
-
-  onRepositoryProgress: (callback: (progress: unknown) => void) => {
-    ipcRenderer.on('repository-progress', (_, progress) => callback(progress))
-  },
-  removeRepositoryProgressListener: () => {
-    ipcRenderer.removeAllListeners('repository-progress')
-  },
-
-  onDependencyProgress: (callback: (progress: unknown) => void) => {
-    ipcRenderer.on('dependency-progress', (_, progress) => callback(progress))
-  },
-  removeDependencyProgressListener: () => {
-    ipcRenderer.removeAllListeners('dependency-progress')
   },
 
   // 监听完整初始化进度

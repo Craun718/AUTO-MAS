@@ -20,47 +20,47 @@
   </div>
 
   <!-- 主要内容 -->
-  <div class="scripts-header">
+  <div class="scripts-header app-page-header">
     <div class="header-left">
-      <h1 class="page-title">{{ t('scripts.title') }}</h1>
+      <h1 class="page-title app-page-title">{{ t('core.scripts.title') }}</h1>
       <DocLink :url="MAS_DOC_URLS.scripts" />
       <a-input
         v-model:value="scriptSearchKeyword"
         allow-clear
         class="script-search"
-        :placeholder="t('scripts.searchPlaceholder')"
-        :aria-label="t('scripts.searchAria')"
+        :placeholder="t('core.scripts.searchPlaceholder')"
+        :aria-label="t('core.scripts.searchAria')"
       >
         <template #prefix><SearchOutlined /></template>
       </a-input>
     </div>
     <div class="header-actions">
       <a-space size="middle">
-        <a-tooltip :title="t('scripts.collapseAllTip')">
+        <a-tooltip :title="t('core.scripts.collapseAllTip')">
           <a-button
             size="large"
             :disabled="scripts.length === 0 || isSearching"
             @click="handleCollapseAll"
           >
             <template #icon><UpOutlined /></template>
-            {{ t('scripts.collapseAll') }}
+            {{ t('core.scripts.collapseAll') }}
           </a-button>
         </a-tooltip>
-        <a-tooltip :title="t('scripts.expandAllTip')">
+        <a-tooltip :title="t('core.scripts.expandAllTip')">
           <a-button
             size="large"
             :disabled="scripts.length === 0 || isSearching"
             @click="handleExpandAll"
           >
             <template #icon><DownOutlined /></template>
-            {{ t('scripts.expandAll') }}
+            {{ t('core.scripts.expandAll') }}
           </a-button>
         </a-tooltip>
         <a-button type="primary" size="large" class="link" @click="handleAddScript">
           <template #icon>
             <PlusOutlined />
           </template>
-          {{ t('scripts.create.title') }}
+          {{ t('core.scripts.create.title') }}
         </a-button>
       </a-space>
     </div>
@@ -74,7 +74,9 @@
     class="script-list-error"
   >
     <template #action>
-      <a-button :loading="listLoading" @click="loadScripts">{{ t('apiErrors.retry') }}</a-button>
+      <a-button :loading="listLoading" @click="loadScripts">{{
+        t('core.apiErrors.retry')
+      }}</a-button>
     </template>
   </a-alert>
 
@@ -89,15 +91,12 @@
     "
     class="empty-state"
   >
-    <div class="empty-content">
-      <div class="empty-image-container">
-        <img src="@/assets/NoData.png" :alt="t('scripts.empty.alt')" class="empty-image" />
-      </div>
-      <div class="empty-text-content">
-        <h3 class="empty-title">{{ t('scripts.empty.title') }}</h3>
-        <p class="empty-description">{{ t('scripts.empty.desc') }}</p>
-      </div>
-    </div>
+    <NoData :image-style="{ height: '120px' }">
+      <template #description>
+        <h3 class="empty-title">{{ t('core.scripts.empty.title') }}</h3>
+        <p class="empty-description">{{ t('core.scripts.empty.desc') }}</p>
+      </template>
+    </NoData>
   </div>
 
   <div
@@ -106,9 +105,9 @@
     "
     class="empty-state"
   >
-    <a-empty :description="t('scripts.empty.noMatch')">
-      <a-button @click="scriptSearchKeyword = ''">{{ t('scripts.clearSearch') }}</a-button>
-    </a-empty>
+    <NoData :description="t('core.scripts.empty.noMatch')">
+      <a-button @click="scriptSearchKeyword = ''">{{ t('core.scripts.clearSearch') }}</a-button>
+    </NoData>
   </div>
 
   <ScriptTable
@@ -154,7 +153,8 @@
 </template>
 
 <script setup lang="ts">
-import { requestTaskStart, stopNativeConfig } from '@/composables/useTaskApi'
+import { TaskMode } from '@/api'
+import { requestScriptConfigStart, stopNativeConfig } from '@/composables/useTaskApi'
 
 import { useI18n } from 'vue-i18n'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
@@ -172,12 +172,8 @@ import { getApiErrorMessage } from '@/utils/apiError'
 import ScriptCreateDialog from '@/views/scripts/components/ScriptCreateDialog.vue'
 import type { ScriptType } from '@/types/script'
 import type { ScriptListItem, ScriptListUser } from '@/views/scripts/scriptListModel'
-import {
-  getScriptEditSegment,
-  isMfwFamily,
-  type TemplateRequest,
-} from '@/views/scripts/components/scriptCreateFlow'
-import { maafwRouteLocation } from '@/router/maafwFlavorRoutes'
+import { isMfwFamily, type TemplateRequest } from '@/views/scripts/components/scriptCreateFlow'
+import { scriptEditorLocation } from '@/router/scriptEditorRoutes'
 import { useScriptApi } from '@/composables/useScriptApi'
 import { useScriptList } from '@/views/scripts/useScriptList'
 import { useUserApi } from '@/composables/useUserApi'
@@ -199,7 +195,6 @@ import {
 import { useMaaFWEmbeddedApi } from '@/composables/useMaaFWEmbeddedApi'
 import type { MaaFWEmbeddedSourceItem } from '@/api'
 import { Service } from '@/api/services/Service'
-import { TaskCreateIn } from '@/api/models/TaskCreateIn'
 import DocLink from '@/components/DocLink.vue'
 import { showConfigDiscardWarning } from '@/utils/configSessionDiscard'
 import { MAS_DOC_URLS } from '@/utils/openExternal'
@@ -259,42 +254,42 @@ const configMaskView = computed(() => {
     case 'MAA':
       return {
         iconColor: '#1890ff',
-        title: t('scripts.mask.maaTitle'),
-        description: t('scripts.mask.maaDesc'),
-        tip: t('scripts.mask.unlockTip'),
-        button: t('scripts.mask.saveConfig'),
+        title: t('core.scripts.mask.maaTitle'),
+        description: t('core.scripts.mask.maaDesc'),
+        tip: t('core.scripts.mask.unlockTip'),
+        button: t('core.scripts.mask.saveConfig'),
       }
     case 'SRC':
       return {
         iconColor: '#722ed1',
-        title: t('scripts.mask.srcTitle'),
-        description: t('scripts.mask.srcDesc'),
-        tip: t('scripts.mask.unlockTip'),
-        button: t('scripts.mask.saveConfig'),
+        title: t('core.scripts.mask.srcTitle'),
+        description: t('core.scripts.mask.srcDesc'),
+        tip: t('core.scripts.mask.unlockTip'),
+        button: t('core.scripts.mask.saveConfig'),
       }
     case 'MaaEnd':
       return {
         iconColor: 'var(--ant-color-primary)',
-        title: t('scripts.mask.maaEndScriptTitle'),
-        description: t('scripts.mask.maaEndScriptDesc'),
-        tip: t('scripts.mask.maaEndUnlockTip'),
-        button: t('scripts.mask.saveConfig'),
+        title: t('core.scripts.mask.maaEndScriptTitle'),
+        description: t('core.scripts.mask.maaEndScriptDesc'),
+        tip: t('core.scripts.mask.maaEndUnlockTip'),
+        button: t('core.scripts.mask.saveConfig'),
       }
     case 'Okww':
       return {
         iconColor: 'var(--ant-color-primary)',
-        title: t('scripts.mask.okwwTitle'),
-        description: t('scripts.mask.okwwDesc'),
-        tip: t('scripts.mask.okwwUnlockTip'),
-        button: t('scripts.mask.saveSettings'),
+        title: t('core.scripts.mask.okwwTitle'),
+        description: t('core.scripts.mask.okwwDesc'),
+        tip: t('core.scripts.mask.okwwUnlockTip'),
+        button: t('core.scripts.mask.saveSettings'),
       }
     case 'Whimbox':
       return {
         iconColor: 'var(--ant-color-primary)',
-        title: t('scripts.mask.whimboxTitle'),
-        description: t('scripts.mask.whimboxDesc'),
-        tip: t('scripts.mask.whimboxUnlockTip'),
-        button: t('scripts.mask.saveSettings'),
+        title: t('core.scripts.mask.whimboxTitle'),
+        description: t('core.scripts.mask.whimboxDesc'),
+        tip: t('core.scripts.mask.whimboxUnlockTip'),
+        button: t('core.scripts.mask.saveSettings'),
       }
     default:
       return null
@@ -321,9 +316,6 @@ const handleSaveConfigMask = () => {
       break
   }
 }
-
-// 与新建流程同一张表（MaaFW 与各特调的后缀取自特调注册表）
-const getScriptEditPath = (type: ScriptType) => getScriptEditSegment(type)
 
 // 配置会话超时：30 分钟没保存就自动断开
 const CONFIG_SESSION_TIMEOUT_MS = 30 * 60 * 1000
@@ -380,7 +372,7 @@ const loadScripts = async () => {
     const result = await getScriptsWithUsers()
     if (!scriptListError.value) scripts.value = result
   } catch (error) {
-    const errorMsg = getApiErrorMessage(error, t('apiErrors.scriptListFailed'))
+    const errorMsg = getApiErrorMessage(error, t('core.apiErrors.scriptListFailed'))
     logger.error(`加载脚本列表失败: ${errorMsg}`)
     scriptListError.value = errorMsg
   } finally {
@@ -445,7 +437,7 @@ const loadMfwSources = async () => {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`加载可复用的 MFW 脚本失败: ${errorMsg}`)
     mfwSources.value = []
-    mfwSourcesError.value = t('scripts.toast.mfwSourcesFailed', { error: errorMsg })
+    mfwSourcesError.value = t('core.scripts.toast.mfwSourcesFailed', { error: errorMsg })
   } finally {
     mfwSourcesLoading.value = false
   }
@@ -474,11 +466,7 @@ const loadTemplates = async (query: TemplateRequest = { page: 1, keyword: '' }) 
 }
 
 const handleEditScript = (script: ScriptListItem) => {
-  router.push(
-    isMfwFamily(script.type)
-      ? maafwRouteLocation(script.type, 'script', { id: script.id })
-      : `/scripts/${script.id}/edit/${getScriptEditPath(script.type)}`
-  )
+  router.push(scriptEditorLocation(script.type, 'script', { id: script.id }))
 }
 
 const handleDeleteScript = async (script: ScriptListItem) => {
@@ -490,70 +478,17 @@ const handleDeleteScript = async (script: ScriptListItem) => {
 }
 
 const handleAddUser = (script: ScriptListItem) => {
-  // 根据脚本类型跳转到对应的用户添加页面
-  if (isMfwFamily(script.type)) {
-    // MaaFW 与各特调共用一个用户页，路由按特调注册表生成
-    router.push(maafwRouteLocation(script.type, 'userAdd', { scriptId: script.id }))
-  } else if (script.type === 'MAA') {
-    router.push(`/scripts/${script.id}/users/add/maa`)
-  } else if (script.type === 'SRC') {
-    router.push(`/scripts/${script.id}/users/add/src`)
-  } else if (script.type === 'MaaEnd') {
-    router.push(`/scripts/${script.id}/users/add/maaend`)
-  } else if (script.type === 'Okww') {
-    router.push(`/scripts/${script.id}/users/add/okww`)
-  } else if (script.type === 'OkNte') {
-    router.push(`/scripts/${script.id}/users/add/oknte`)
-  } else if (script.type === 'HSR') {
-    router.push(`/scripts/${script.id}/users/add/hsr`)
-  } else if (script.type === 'BetterGI') {
-    router.push(`/scripts/${script.id}/users/add/bettergi`)
-  } else if (script.type === 'ZzzOd') {
-    router.push(`/scripts/${script.id}/users/add/zzzod`)
-  } else if (script.type === 'BAAH') {
-    router.push(`/scripts/${script.id}/users/add/baah`)
-  } else if (script.type === 'Whimbox') {
-    router.push(`/scripts/${script.id}/users/add/whimbox`)
-  } else {
-    router.push(`/scripts/${script.id}/users/add/general`)
-  }
+  router.push(scriptEditorLocation(script.type, 'userAdd', { scriptId: script.id }))
 }
 
 const handleEditUser = (user: ScriptListUser) => {
-  // 从用户数据中找到对应的脚本
-  const script = scripts.value.find(s => s.id === user.scriptId)
+  const script = scripts.value.find(item => item.id === user.scriptId)
   if (script) {
-    // 根据脚本类型跳转到对应的用户编辑页面
-    if (isMfwFamily(script.type)) {
-      // MaaFW 与各特调共用一个用户页，路由按特调注册表生成
-      router.push(
-        maafwRouteLocation(script.type, 'userEdit', { scriptId: script.id, userId: user.id })
-      )
-    } else if (script.type === 'MAA') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/maa`)
-    } else if (script.type === 'SRC') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/src`)
-    } else if (script.type === 'MaaEnd') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/maaend`)
-    } else if (script.type === 'Okww') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/okww`)
-    } else if (script.type === 'OkNte') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/oknte`)
-    } else if (script.type === 'HSR') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/hsr`)
-    } else if (script.type === 'BetterGI') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/bettergi`)
-    } else if (script.type === 'ZzzOd') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/zzzod`)
-    } else if (script.type === 'BAAH') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/baah`)
-    } else if (script.type === 'Whimbox') {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/whimbox`)
-    } else {
-      router.push(`/scripts/${script.id}/users/${user.id}/edit/general`)
-    }
+    router.push(
+      scriptEditorLocation(script.type, 'userEdit', { scriptId: script.id, userId: user.id })
+    )
   } else {
-    message.error(t('scripts.toast.scriptNotFound'))
+    message.error(t('core.scripts.toast.scriptNotFound'))
   }
 }
 
@@ -561,7 +496,7 @@ const handleDeleteUser = async (user: ScriptListUser) => {
   // 从用户数据中找到对应的脚本
   const script = scripts.value.find(s => s.id === user.scriptId)
   if (!script) {
-    message.error(t('scripts.toast.scriptNotFound'))
+    message.error(t('core.scripts.toast.scriptNotFound'))
     return
   }
 
@@ -630,19 +565,13 @@ const startConfigSession = async (
   onCompleted?: (data: WSTaskCompletedData, discardedReason: string | null) => void
 ) => {
   if (activeConnections.value.has(targetId)) {
-    message.warning(t('scripts.toast.targetConfiguring'))
+    message.warning(t('core.scripts.toast.targetConfiguring'))
     return false
   }
 
-  const response = await requestTaskStart(
-    {
-      taskId: targetId,
-      mode: TaskCreateIn.mode.SCRIPT_CONFIG,
-    },
-    { source: 'script_config' }
-  )
+  const response = await requestScriptConfigStart(targetId, false, 'script')
   if (response.code !== 200 || !response.taskId) {
-    throw new Error(response.message || t('scripts.toast.startFailedRaw', { label }))
+    throw new Error(response.message || t('core.scripts.toast.startFailedRaw', { label }))
   }
 
   setActiveState()
@@ -658,7 +587,7 @@ const startConfigSession = async (
     subscribe({ id: response.taskId, type: WS_TASK_NOTICE }, wsMessage => {
       const data = wsMessage.data as unknown as WSTaskNoticeData
       if (data.level === 'error') {
-        message.error(t('scripts.toast.configFailed', { label, error: data.message }))
+        message.error(t('core.scripts.toast.configFailed', { label, error: data.message }))
       }
     }),
     subscribe({ id: response.taskId, type: WS_TASK_CONFIG_DISCARDED }, wsMessage => {
@@ -685,12 +614,12 @@ const startConfigSession = async (
 const stopConfigSession = async (targetId: string, label: string, clearState: () => void) => {
   const connection = activeConnections.value.get(targetId)
   if (!connection) {
-    message.error(t('scripts.toast.noSession'))
+    message.error(t('core.scripts.toast.noSession'))
     return false
   }
   const response = await stopNativeConfig(connection.taskId, 'save')
   if (response.code !== 200) {
-    throw new Error(response.message || t('scripts.toast.saveFailedRaw', { label }))
+    throw new Error(response.message || t('core.scripts.toast.saveFailedRaw', { label }))
   }
   // 丢弃帧先于停止响应写出，但到达顺序不保证，等一个回合再判定改动是否生效
   await new Promise(resolve => setTimeout(resolve, DISCARD_FRAME_GRACE_MS))
@@ -712,31 +641,31 @@ const handleStartScriptConfig = async (script: ScriptListItem, kind: 'MAA' | 'SR
         // 改动被丢弃时弹窗已说明去向，再提示「已完成」互相矛盾
         if (discardedReason) return
         if (data.outcome === 'success') {
-          message.success(t('scripts.toast.configDone', { name: script.name }))
+          message.success(t('core.scripts.toast.configDone', { name: script.name }))
         }
       }
     )
     if (!started) return
 
-    message.success(t('scripts.toast.configStarted', { name: script.name, label: kind }))
+    message.success(t('core.scripts.toast.configStarted', { name: script.name, label: kind }))
     scheduleConfigSessionTimeout(script.id, clearConfigMask, () =>
-      message.info(t('scripts.toast.sessionTimeout', { name: script.name }))
+      message.info(t('core.scripts.toast.sessionTimeout', { name: script.name }))
     )
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`启动${kind}配置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.startConfigError', { label: kind, error: errorMsg }))
+    message.error(t('core.scripts.toast.startConfigError', { label: kind, error: errorMsg }))
   }
 }
 
 const handleSaveScriptConfig = async (script: ScriptListItem, kind: 'MAA' | 'SRC' | 'Whimbox') => {
   try {
     const saved = await stopConfigSession(script.id, kind, clearConfigMask)
-    if (saved) message.success(t('scripts.toast.configSaved', { name: script.name }))
+    if (saved) message.success(t('core.scripts.toast.configSaved', { name: script.name }))
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`保存${kind}配置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.saveConfigError', { label: kind, error: errorMsg }))
+    message.error(t('core.scripts.toast.saveConfigError', { label: kind, error: errorMsg }))
   }
 }
 
@@ -754,7 +683,7 @@ const handleStartMaaEndConfig = async (script: ScriptListItem) => {
   try {
     const controllerType = script.controllerType
     if (controllerType !== 'Win32-Front') {
-      message.warning(t('scripts.toast.maaEndUnsupported'))
+      message.warning(t('core.scripts.toast.maaEndUnsupported'))
       return
     }
 
@@ -768,14 +697,14 @@ const handleStartMaaEndConfig = async (script: ScriptListItem) => {
     )
     if (!started) return
 
-    message.success(t('scripts.toast.maaEndScriptStarted', { script: script.name }))
+    message.success(t('core.scripts.toast.maaEndScriptStarted', { script: script.name }))
     scheduleConfigSessionTimeout(script.id, clearConfigMask, () =>
-      message.info(t('scripts.toast.sessionTimeout', { name: script.name }))
+      message.info(t('core.scripts.toast.sessionTimeout', { name: script.name }))
     )
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`启动 MaaEnd 配置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.startConfigError', { label: 'MaaEnd', error: errorMsg }))
+    message.error(t('core.scripts.toast.startConfigError', { label: 'MaaEnd', error: errorMsg }))
   }
 }
 
@@ -783,12 +712,12 @@ const handleSaveMaaEndConfig = async (script: ScriptListItem) => {
   try {
     const saved = await stopConfigSession(script.id, 'MaaEnd', clearConfigMask)
     if (saved) {
-      message.success(t('scripts.toast.configSaved', { name: script.name }))
+      message.success(t('core.scripts.toast.configSaved', { name: script.name }))
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`保存 MaaEnd 配置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.saveConfigError', { label: 'MaaEnd', error: errorMsg }))
+    message.error(t('core.scripts.toast.saveConfigError', { label: 'MaaEnd', error: errorMsg }))
   }
 }
 
@@ -802,22 +731,22 @@ const handleStartOkwwConfig = async (script: ScriptListItem) => {
       },
       clearConfigMask
     )
-    if (started) message.success(t('scripts.toast.okwwStarted', { name: script.name }))
+    if (started) message.success(t('core.scripts.toast.okwwStarted', { name: script.name }))
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`启动 ok-ww 设置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.okwwStartFailed', { error: errorMsg }))
+    message.error(t('core.scripts.toast.okwwStartFailed', { error: errorMsg }))
   }
 }
 
 const handleSaveOkwwConfig = async (script: ScriptListItem) => {
   try {
     const saved = await stopConfigSession(script.id, 'ok-ww', clearConfigMask)
-    if (saved) message.success(t('scripts.toast.okwwSaved', { name: script.name }))
+    if (saved) message.success(t('core.scripts.toast.okwwSaved', { name: script.name }))
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`保存 ok-ww 设置失败: ${errorMsg}`)
-    message.error(t('scripts.toast.okwwSaveFailed', { error: errorMsg }))
+    message.error(t('core.scripts.toast.okwwSaveFailed', { error: errorMsg }))
   }
 }
 
@@ -826,7 +755,7 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
     // 找到该用户对应的脚本
     const script = scripts.value.find(s => s.id === user.scriptId)
     if (!script) {
-      message.error(t('scripts.toast.scriptNotFound'))
+      message.error(t('core.scripts.toast.scriptNotFound'))
       return
     }
     const newStatus = !user.Info.Status
@@ -837,14 +766,14 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
     })
 
     if (result) {
-      message.success(t('scripts.toast.userStatusUpdated'))
+      message.success(t('core.scripts.toast.userStatusUpdated'))
       // 更新本地用户状态
       user.Info.Status = newStatus
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`更新用户状态失败: ${errorMsg}`)
-    message.error(t('scripts.toast.userStatusFailed', { error: errorMsg }))
+    message.error(t('core.scripts.toast.userStatusFailed', { error: errorMsg }))
   }
 }
 </script>
@@ -922,15 +851,6 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
   text-align: center;
 }
 
-.empty-image-container {
-  margin-bottom: 16px;
-}
-
-.empty-image {
-  max-width: 100%;
-  height: auto;
-}
-
 .empty-title {
   font-size: 18px;
   font-weight: 500;
@@ -944,20 +864,12 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
   margin: 0;
 }
 
-.scripts-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-end;
-  margin-bottom: 24px;
-  padding: 0 4px;
-}
-
 .header-left {
   display: flex;
   flex: 1;
   min-width: 0;
   align-items: center;
-  gap: 24px;
+  gap: 16px;
 }
 
 .script-search {
@@ -966,19 +878,12 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
 
 .header-actions {
   flex-shrink: 0;
-  margin-left: 16px;
 }
 
 @media (max-width: 768px) {
-  .page-title {
-    font-size: 24px;
-  }
-
   .scripts-header {
     align-items: stretch;
     flex-direction: column;
-    gap: 16px;
-    padding: 0 2px;
   }
 
   .header-left {
@@ -990,24 +895,9 @@ const handleToggleUserStatus = async (user: ScriptListUser) => {
   .script-search {
     width: 100%;
   }
-
-  .header-actions {
-    margin-left: 0;
-  }
 }
 
 .page-title {
-  margin: 0 0 8px 0;
-  font-size: 32px;
-  font-weight: 700;
-  color: var(--ant-color-text);
-  background: var(
-    --app-page-title-color,
-    linear-gradient(135deg, var(--ant-color-primary), var(--ant-color-primary-hover))
-  );
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

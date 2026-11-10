@@ -1,18 +1,52 @@
 import { spawn } from 'child_process'
+import { BrowserWindow } from 'electron'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
 
+import { analyticsService } from './analyticsService'
 import { BackendService } from './backendService'
-import { RUNTIME_EXE_ENV, RUNTIME_MODE_ENV } from './runtime'
+import { getFluxdownInstallEnvironment } from './fluxdownInstallService'
+import { InitializationService } from './initializationService'
+import { createRuntimeClient, RUNTIME_EXE_ENV, RUNTIME_MODE_ENV } from './runtime'
+import {
+  captureScheduledWakeupContext,
+  prepareSystemResumeRecovery,
+  scheduledWakeupBackendReady,
+} from './scheduledWakeup'
 
 vi.mock('child_process', () => ({ spawn: vi.fn() }))
-// resolveRuntimeLaunchMode 的构建默认值这一级要读 app.isPackaged；本文件全部用例都显式
-// 设置 RUNTIME_MODE_ENV 走环境变量这一级，isPackaged 固定 false 即可，不需要逐用例切换。
-vi.mock('electron', () => ({ app: { isPackaged: false, getVersion: () => '5.5.0-beta.3' } }))
+vi.mock('https', () => ({
+  get: () => {
+    const request = new EventEmitter()
+    queueMicrotask(() => request.emit('error', new Error('offline')))
+    return request
+  },
+}))
+// 同时验证开发 Electron 与打包 Electron 的环境会显式传到 Runtime，且覆盖继承值。
+const appState = vi.hoisted(() => ({ isPackaged: false, appPath: '', userData: '' }))
+const ipcHandlers = vi.hoisted(() => new Map<string, (...args: unknown[]) => unknown>())
+vi.mock('electron', () => ({
+  ipcMain: {
+    handle: (channel: string, handler: (...args: unknown[]) => unknown) =>
+      ipcHandlers.set(channel, handler),
+  },
+  BrowserWindow: class {
+    webContents = { isDestroyed: () => false, send: vi.fn() }
+  },
+  app: {
+    get isPackaged() {
+      return appState.isPackaged
+    },
+    getVersion: () => '5.5.0-beta.3',
+    getAppPath: () => appState.appPath,
+    getPath: (name: string) =>
+      name === 'userData' ? appState.userData : join(dirname(appState.appPath), 'AUTO-MAS.exe'),
+  },
+}))
 vi.mock('../utils/processManager', () => ({
   killAllRelatedProcesses: vi.fn(async () => undefined),
 }))
@@ -37,15 +71,11 @@ vi.mock('./sentry', () => ({
   recordMainCount: vi.fn(),
   recordMainDuration: vi.fn(),
 }))
-vi.mock('./environmentService', () => ({ isDevelopmentEnvironment: () => true }))
-vi.mock('./instanceConfig', () => ({ resolveHttpPort: vi.fn(() => 36164) }))
-
 const { killAllRelatedProcesses } = await import('../utils/processManager')
-const { resolveHttpPort } = await import('./instanceConfig')
+const { getRendererEnvironmentArguments } = await import('./instanceConfig')
 
 const spawnMock = vi.mocked(spawn)
 const killAllMock = vi.mocked(killAllRelatedProcesses)
-const resolveHttpPortMock = vi.mocked(resolveHttpPort)
 
 const fixturesDir = join(dirname(fileURLToPath(import.meta.url)), 'runtime', '__fixtures__')
 
@@ -116,19 +146,13 @@ function mockSpawn(): void {
  * 会在 supervise 前创建仓外的 Runtime 根目录，常量路径会把目录建到真实磁盘上。
  */
 let appRoot: string
-/** development 模式的 Runtime 根目录：非 Electron 环境下是 appRoot 同级的 `<目录名>-runtime`。 */
+/** 模拟 Electron 的仓外 userData，隔离开发模式的 Runtime 根目录。 */
 let runtimeRoot: string
-// Runtime 与 python 可执行文件的存在性都用 fs 判断，借用一定存在的 node 自身路径。
+// Runtime 可执行文件的存在性都用 fs 判断，借用一定存在的 node 自身路径。
 const EXISTING_EXE = process.execPath
-const LOCAL_ENDPOINT = 'http://127.0.0.1:36164'
-
-const mirrorServiceStub = {
-  getApiEndpoint: (key: string) => (key === 'local' ? LOCAL_ENDPOINT : 'ws://127.0.0.1:36164'),
-  getApiEndpoints: () => ({ local: LOCAL_ENDPOINT, websocket: 'ws://127.0.0.1:36164' }),
-}
 
 function createService(): BackendService {
-  return new BackendService(appRoot, mirrorServiceStub as never)
+  return new BackendService(appRoot)
 }
 
 const operationId = '01M1F6M33JFZZ7Y85BE5S849ZN'
@@ -172,7 +196,7 @@ const stoppedResultLine = line({
   details: {},
 })
 
-/** 等第 index 次 spawn（Runtime 或 python）发生，再往那个假子进程里喂数据。 */
+/** 等第 index 次 spawn（Runtime）发生，再往那个假子进程里喂数据。 */
 async function waitForSpawn(index = 0): Promise<FakeChild> {
   await vi.waitFor(() => expect(spawnMock.mock.calls.length).toBeGreaterThan(index))
   return spawnMock.mock.results[index].value as FakeChild
@@ -190,11 +214,11 @@ function spawnedEnv(index = 0): NodeJS.ProcessEnv {
  * development 模式的第一次 spawn 是 `environment ensure`：用真机夹具让它成功结束，
  * 再返回随后 spawn 出来的 `backend supervise` 子进程。
  */
-async function passEnvironmentEnsure(): Promise<FakeChild> {
-  const ensure = await waitForSpawn(0)
+async function passEnvironmentEnsure(offset = 0): Promise<FakeChild> {
+  const ensure = await waitForSpawn(offset)
   ensure.stdout.feed(fixtureLines('environment-ensure.ndjson').join(''))
   ensure.close(0)
-  return waitForSpawn(1)
+  return waitForSpawn(offset + 1)
 }
 
 /**
@@ -202,28 +226,31 @@ async function passEnvironmentEnsure(): Promise<FakeChild> {
  * bootstrap --if-needed，各 spawn 一次），用真实成功夹具让它们结束，
  * 再返回随后 spawn 出来的 backend supervise 子进程。
  */
-async function passManagedPreparation(): Promise<FakeChild> {
-  const check = await waitForSpawn(0)
+async function passManagedPreparation(offset = 0): Promise<FakeChild> {
+  const check = await waitForSpawn(offset)
   check.stdout.feed(fixtureLines('bootstrap-success.ndjson').join(''))
   check.close(0)
-  const bootstrap = await waitForSpawn(1)
+  const bootstrap = await waitForSpawn(offset + 1)
   bootstrap.stdout.feed(fixtureLines('bootstrap-success.ndjson').join(''))
   bootstrap.close(0)
-  return waitForSpawn(2)
+  return waitForSpawn(offset + 2)
 }
 
 const fetchMock = vi.fn()
 
 beforeEach(() => {
+  appState.isPackaged = false
   appRoot = mkdtempSync(join(tmpdir(), 'auto-mas-backend-'))
-  runtimeRoot = join(dirname(appRoot), `${basename(appRoot)}-runtime`)
+  appState.appPath = join(appRoot, 'frontend')
+  appState.userData = mkdtempSync(join(tmpdir(), 'auto-mas-backend-userdata-'))
+  runtimeRoot = join(appState.userData, 'auto-mas-runtime')
   spawnMock.mockReset()
   killAllMock.mockClear()
-  resolveHttpPortMock.mockClear()
+  vi.stubEnv('AUTO_MAS_HTTP_PORT', undefined)
   fetchMock.mockReset()
-  // 宿主环境若带着这个变量，会经 process.env 原样继承，干扰对「不设」的断言。
+  // 各用例显式构造宿主环境，验证应用环境不会被继承值覆盖。
   delete process.env.AUTO_MAS_ENV
-  // 旧链路启动前会探测是否已有后端：默认不可达。
+  // 就绪时的后端版本由健康接口给出。
   // health 默认带 version 且与前端 mock 版本（5.5.0-beta.3 归一化后）一致。
   fetchMock.mockImplementation(async (url: unknown) => {
     if (String(url).includes('/api/core/health')) {
@@ -237,14 +264,30 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
+  process.argv = process.argv.filter(arg => arg !== '--connect-existing-backend')
   delete process.env[RUNTIME_MODE_ENV]
   delete process.env[RUNTIME_EXE_ENV]
   rmSync(appRoot, { recursive: true, force: true })
-  rmSync(runtimeRoot, { recursive: true, force: true })
+  rmSync(appState.userData, { recursive: true, force: true })
 })
 
 // ==================== Runtime 监督链路 ====================
+
+it('metadata-only Runtime clients do not retain a healthy resume source', async () => {
+  vi.useFakeTimers()
+  try {
+    prepareSystemResumeRecovery()
+    createRuntimeClient({ runtimePath: EXISTING_EXE, appRoot })
+    // 更新检查与 doctor 也创建客户端，但不启动后端，不应锁存来源。
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000)
+    expect(captureScheduledWakeupContext().resumedAt).toBeUndefined()
+  } finally {
+    scheduledWakeupBackendReady()
+    vi.useRealTimers()
+  }
+})
 
 describe('development 模式', () => {
   beforeEach(() => {
@@ -252,7 +295,8 @@ describe('development 模式', () => {
     process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
   })
 
-  it('就绪事件到达后 resolve，端点取自 Runtime 下发的 baseUrl', async () => {
+  it.each([false, true])('应用环境决定端口，端点采纳就绪事件：%s', async isPackaged => {
+    appState.isPackaged = isPackaged
     const service = createService()
     mockSpawn()
 
@@ -291,6 +335,10 @@ describe('development 模式', () => {
       'development',
       '--repo',
       appRoot,
+      '--port',
+      isPackaged ? '36163' : '36164',
+      '--shutdown-timeout',
+      '30',
     ])
 
     // WS 根地址由 baseUrl 派生，不按 resolveHttpPort 另算。
@@ -299,20 +347,95 @@ describe('development 模式', () => {
       websocket: 'ws://127.0.0.1:36163',
     })
     expect(service.getStatus()).toMatchObject({ isRunning: true, pid: 4242 })
-    expect(service.isRuntimeSupervised()).toBe(true)
+    expect(service.getStatus().runtimeSupervised).toBe(true)
 
-    // 端口与身份归 Runtime 注入，Electron 不再注入这两个变量；开发标记则两次 spawn 都带上，
-    // 让受监督的开发版后端仍按开发环境关闭遥测上报。
-    expect(resolveHttpPortMock).not.toHaveBeenCalled()
+    // 端口与身份由 Runtime 注入，应用环境随两次 spawn 传入，保持开发态遥测隔离。
     for (const index of [0, 1]) {
       expect(spawnedEnv(index).AUTO_MAS_HTTP_PORT).toBeUndefined()
       expect(spawnedEnv(index).AUTO_MAS_DEV).toBeUndefined()
-      expect(spawnedEnv(index).AUTO_MAS_ENV).toBe('development')
+      expect(spawnedEnv(index).AUTO_MAS_ENV).toBe(isPackaged ? 'production' : 'development')
+      expect(spawnedEnv(index).AUTO_MAS_INSTALL_TOKEN).toBe(
+        getFluxdownInstallEnvironment().AUTO_MAS_INSTALL_TOKEN
+      )
     }
 
     child.stdout.feed(stoppedResultLine)
     child.close(0)
   })
+
+  it.each(['development', 'managed'] as const)(
+    '自定义端口透传，端点采纳就绪事件：%s',
+    async mode => {
+      appState.isPackaged = true
+      process.env[RUNTIME_MODE_ENV] = mode
+      vi.stubEnv('AUTO_MAS_HTTP_PORT', '36184')
+      try {
+        mockSpawn()
+        const service = createService()
+        const pending = service.startBackend()
+        const child = await (mode === 'managed'
+          ? passManagedPreparation()
+          : passEnvironmentEnsure())
+        child.stdout.feed(helloLine + runningStateLine)
+        expect(await pending).toEqual({ success: true })
+        expect(spawnedArgs(mode === 'managed' ? 2 : 1).slice(-4)).toEqual([
+          '--port',
+          '36184',
+          '--shutdown-timeout',
+          '30',
+        ])
+        expect(service.getRuntimeApiEndpoints()?.local).toBe('http://127.0.0.1:36163')
+        child.stdout.feed(stoppedResultLine)
+        child.close(0)
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  )
+
+  it.each([1, 80, 1023])('Runtime 开发启动在准备前明确拒绝低端口 %s', async port => {
+    vi.stubEnv('AUTO_MAS_HTTP_PORT', String(port))
+    try {
+      mockSpawn()
+      const result = await createService().startBackend()
+      expect(result).toMatchObject({ success: false, code: 'INVALID_ARGUMENT' })
+      expect(result.error).toContain('1024–65535')
+      expect(result.error).toContain('yarn web')
+      expect(spawnMock).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it.each(['completes', 'times-out'] as const)(
+    '开发后端清理超过 5 秒时等待完整预算：%s',
+    async outcome => {
+      mockSpawn()
+      const service = createService()
+      const pending = service.startBackend()
+      const child = await passEnvironmentEnsure()
+      child.stdout.feed(helloLine + runningStateLine)
+      await pending
+      vi.useFakeTimers()
+      try {
+        const stopped = service.stopBackend()
+        await vi.waitFor(() => expect(child.stdin.chunks).toHaveLength(1))
+        await vi.advanceTimersByTimeAsync(7000)
+        expect(child.killed).toBe(false)
+        if (outcome === 'completes') {
+          child.stdout.feed(stoppedResultLine)
+          child.close(0)
+        } else {
+          await vi.advanceTimersByTimeAsync(28000)
+          expect(child.killed).toBe(true)
+        }
+        expect(await stopped).toEqual({ success: true })
+      } finally {
+        vi.useRealTimers()
+        if (!child.killed && child.exitCode === null) child.close(0)
+      }
+    }
+  )
 
   it('Runtime 报告就绪但后端版本不匹配时显式失败，不采纳句柄', async () => {
     const service = createService()
@@ -340,7 +463,7 @@ describe('development 模式', () => {
     expect(result.error).toContain('v5.6.1')
     expect(result.error).toContain('v5.5.0-beta.3')
     expect(service.getRuntimeApiEndpoints()).toBeNull()
-    expect(service.isRuntimeSupervised()).toBe(true)
+    expect(service.getStatus().runtimeSupervised).toBe(true)
     expect(killAllMock).not.toHaveBeenCalled()
   })
 
@@ -372,6 +495,134 @@ describe('development 模式', () => {
     expect(child.killed).toBe(false)
     expect(service.getRuntimeApiEndpoints()).toBeNull()
     expect(service.getStatus().isRunning).toBe(false)
+  })
+
+  it.each(['before-hello', 'after-hello'] as const)(
+    'environment ensure 的 %s 阶段退出会取消准备，不再启动后端',
+    async phase => {
+      const service = createService()
+      mockSpawn()
+      const pendingStart = service.startBackend()
+      const ensure = await waitForSpawn(0)
+      const hello = fixtureLines('environment-ensure.ndjson')[0]
+      if (phase === 'after-hello') {
+        ensure.stdout.feed(hello)
+        await Promise.resolve()
+      }
+      const pendingStop = service.stopBackend()
+      try {
+        if (phase === 'before-hello') {
+          ensure.stdout.feed(hello)
+        }
+        await vi.waitFor(() => expect(ensure.stdin.chunks).toHaveLength(1))
+        expect(JSON.parse(ensure.stdin.chunks[0])).toMatchObject({ command: 'cancel' })
+        ensure.stdout.feed(
+          line({
+            ...base,
+            type: 'result',
+            sequence: 2,
+            success: false,
+            code: 'OPERATION_CANCELLED',
+            stage: 'uv.download',
+            status: 'cancelled',
+            message: '已取消',
+            retryable: true,
+            remediation: ['retry'],
+            details: {},
+          })
+        )
+        ensure.close(10)
+        expect((await pendingStart).success).toBe(false)
+        expect(await pendingStop).toEqual({ success: true })
+        expect(spawnMock).toHaveBeenCalledTimes(1)
+        expect(service.getStatus().isRunning).toBe(false)
+        expect(killAllMock).not.toHaveBeenCalled()
+      } finally {
+        if (ensure.exitCode === null && !ensure.killed) ensure.close(10)
+        await Promise.allSettled([pendingStart, pendingStop])
+      }
+    }
+  )
+
+  it.each(['before-hello', 'waiting-ready'] as const)(
+    'supervise 的 %s 阶段退出会取消启动，不等待后端就绪超时',
+    async phase => {
+      const service = createService()
+      mockSpawn()
+      const pendingStart = service.startBackend()
+      const child = await passEnvironmentEnsure()
+      if (phase === 'waiting-ready') {
+        child.stdout.feed(helloLine)
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
+      const pendingStop = service.stopBackend()
+      try {
+        if (phase === 'before-hello') {
+          child.stdout.feed(helloLine)
+          await vi.waitFor(() => expect(child.stdin.chunks).toHaveLength(1))
+          expect(JSON.parse(child.stdin.chunks[0])).toMatchObject({ command: 'shutdown' })
+          expect(child.killed).toBe(false)
+          child.stdout.feed(stoppedResultLine)
+          child.close(0)
+        } else {
+          await vi.waitFor(() => expect(child.stdin.chunks).toHaveLength(1))
+          expect(JSON.parse(child.stdin.chunks[0])).toMatchObject({ command: 'shutdown' })
+          child.stdout.feed(stoppedResultLine)
+          child.close(0)
+        }
+        expect((await pendingStart).success).toBe(false)
+        expect(await pendingStop).toEqual({ success: true })
+        expect(spawnMock).toHaveBeenCalledTimes(2)
+        expect(service.getStatus().isRunning).toBe(false)
+        expect(killAllMock).not.toHaveBeenCalled()
+      } finally {
+        if (child.exitCode === null && !child.killed) child.close(0)
+        await Promise.allSettled([pendingStart, pendingStop])
+      }
+    }
+  )
+
+  it('版本校验期间退出通过 shutdown 等待慢清理，不直接 cancel 强杀后端', async () => {
+    let finishHealth: () => void = () => undefined
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finishHealth = () =>
+            resolve({ ok: true, json: async () => ({ version: 'v5.5.0-beta.3' }) })
+        })
+    )
+    const service = createService()
+    mockSpawn()
+    const pendingStart = service.startBackend()
+    const child = await passEnvironmentEnsure()
+    child.stdout.feed(helloLine + runningStateLine)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
+    const write = child.stdin.write.bind(child.stdin)
+    vi.spyOn(child.stdin, 'write').mockImplementation(chunk => {
+      const result = write(chunk)
+      // Runtime 的 cancel 会直接清理进程；shutdown 才请求后端收尾。
+      if (JSON.parse(chunk).command === 'cancel') child.kill()
+      return result
+    })
+    vi.useFakeTimers()
+    const pendingStop = service.stopBackend()
+    try {
+      await vi.waitFor(() => expect(child.stdin.chunks).toHaveLength(1))
+      expect(JSON.parse(child.stdin.chunks[0])).toMatchObject({ command: 'shutdown' })
+      finishHealth()
+      await vi.advanceTimersByTimeAsync(7000)
+      expect(child.killed).toBe(false)
+      child.stdout.feed(stoppedResultLine)
+      child.close(0)
+      expect((await pendingStart).success).toBe(false)
+      expect(await pendingStop).toEqual({ success: true })
+      expect(service.getStatus().isRunning).toBe(false)
+    } finally {
+      vi.useRealTimers()
+      finishHealth()
+      if (child.exitCode === null && !child.killed) child.close(0)
+      await Promise.allSettled([pendingStart, pendingStop])
+    }
   })
 
   it('environment ensure 失败时不再 supervise，按它的结果码报告失败', async () => {
@@ -484,7 +735,155 @@ describe('development 模式', () => {
 })
 
 describe('managed 模式', () => {
-  it('不传 --repo、不先跑 environment ensure，--app-root 就是用户数据根', async () => {
+  it.each(['workspace check', 'bootstrap'] as const)(
+    '%s 准备失败时保留 Runtime 协议日志',
+    async command => {
+      appState.isPackaged = true
+      process.env[RUNTIME_MODE_ENV] = 'managed'
+      process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+      const service = createService()
+      mockSpawn()
+      const record = vi.spyOn(analyticsService, 'recordMainEvent')
+
+      const pending = service.startBackend()
+      let preparation = await waitForSpawn(0)
+      if (command === 'bootstrap') {
+        preparation.stdout.feed(
+          line({
+            ...base,
+            type: 'hello',
+            sequence: 1,
+            runtimeVersion: 'dev',
+            command: 'workspace check',
+            capabilities: [],
+          }) +
+            line({
+              ...base,
+              type: 'log',
+              sequence: 2,
+              source: 'runtime',
+              stream: 'stdout',
+              message: '上一次检查成功日志',
+            }) +
+            line({
+              ...base,
+              type: 'result',
+              sequence: 3,
+              success: true,
+              code: 'OK',
+              stage: 'workspace.check',
+              status: 'succeeded',
+              message: '检查完成',
+              retryable: false,
+              remediation: [],
+              details: { healthy: true, version: 'v5.5.0-beta.3' },
+            })
+        )
+        preparation.close(0)
+        preparation = await waitForSpawn(1)
+      }
+      preparation.stdout.feed(
+        line({
+          ...base,
+          type: 'hello',
+          sequence: 1,
+          runtimeVersion: 'dev',
+          command,
+          capabilities: [],
+        }) +
+          line({
+            ...base,
+            type: 'log',
+            sequence: 2,
+            source: 'runtime',
+            stream: 'stdout',
+            message: '准备步骤日志',
+          }) +
+          line({
+            ...base,
+            type: 'log',
+            sequence: 3,
+            source: 'runtime',
+            stream: 'stderr',
+            message: '依赖失败详情',
+          }) +
+          line({
+            ...base,
+            type: 'result',
+            sequence: 4,
+            success: false,
+            code: 'DEPENDENCY_SYNC_FAILED',
+            stage: 'dependency.sync',
+            status: 'failed',
+            message: '准备失败',
+            retryable: true,
+            remediation: ['retry-sync'],
+            details: {},
+          })
+      )
+      preparation.close(50)
+
+      const result = await pending
+      expect(result.success).toBe(false)
+      expect(result.code).toBe('DEPENDENCY_SYNC_FAILED')
+      expect(result.logs).toBe('[stdout]\n准备步骤日志\n\n[stderr]\n依赖失败详情')
+      expect(record).toHaveBeenCalled()
+      expect(JSON.stringify(record.mock.calls)).not.toContain('准备步骤日志')
+      expect(JSON.stringify(record.mock.calls)).not.toContain('依赖失败详情')
+      record.mockRestore()
+      expect(spawnMock).toHaveBeenCalledTimes(command === 'bootstrap' ? 2 : 1)
+    }
+  )
+
+  it('准备命令异常退出时仍保留有界日志，不把日志送入遥测', async () => {
+    appState.isPackaged = true
+    process.env[RUNTIME_MODE_ENV] = 'managed'
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    const service = createService()
+    mockSpawn()
+    const record = vi.spyOn(analyticsService, 'recordMainEvent')
+
+    const pending = service.startBackend()
+    const child = await waitForSpawn(0)
+    child.stdout.feed(
+      line({
+        ...base,
+        type: 'hello',
+        sequence: 1,
+        runtimeVersion: 'dev',
+        command: 'workspace check',
+        capabilities: [],
+      })
+    )
+    for (let i = 0; i < 205; i++) {
+      child.stdout.feed(
+        line({
+          ...base,
+          type: 'log',
+          sequence: i + 2,
+          source: 'runtime',
+          stream: 'stderr',
+          message: `本地诊断-${i}`,
+        })
+      )
+    }
+    child.close(50)
+
+    const result = await pending
+    expect(result.success).toBe(false)
+    expect(result.logs).toContain('本地诊断-5')
+    expect(result.logs).not.toContain('本地诊断-4\n')
+    expect(result.logs).toContain('本地诊断-204')
+    expect(result.logs?.split('\n')).toHaveLength(201)
+    expect(record).toHaveBeenCalled()
+    expect(JSON.stringify(record.mock.calls)).not.toContain('本地诊断-')
+    record.mockRestore()
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('应用环境决定端口，受管目录不变：%s', async isPackaged => {
+    appState.isPackaged = isPackaged
+    process.env.AUTO_MAS_ENV = 'development'
     process.env[RUNTIME_MODE_ENV] = 'managed'
     process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
     const service = createService()
@@ -501,12 +900,427 @@ describe('managed 模式', () => {
     expect(spawnMock).toHaveBeenCalledTimes(3)
     // managed 模式 --app-root 就是用户数据根（与 dataRoot 相同），不是仓外的 runtime 目录。
     expect(spawnedArgs(2).slice(0, 2)).toEqual(['--app-root', appRoot])
-    expect(spawnedArgs(2).slice(-4)).toEqual(['backend', 'supervise', '--mode', 'managed'])
+    expect(spawnedArgs(2).slice(-8)).toEqual([
+      'backend',
+      'supervise',
+      '--mode',
+      'managed',
+      '--port',
+      isPackaged ? '36163' : '36164',
+      '--shutdown-timeout',
+      '30',
+    ])
     expect(spawnedArgs(2)).not.toContain('--repo')
-    expect(spawnedEnv(2).AUTO_MAS_ENV).toBeUndefined()
+    expect(spawnedEnv(2).AUTO_MAS_ENV).toBe(isPackaged ? 'production' : 'development')
+    expect(spawnedEnv(2).AUTO_MAS_INSTALL_TOKEN).toBe(
+      getFluxdownInstallEnvironment().AUTO_MAS_INSTALL_TOKEN
+    )
     expect(existsSync(runtimeRoot)).toBe(false)
 
     child.stdout.feed(stoppedResultLine)
     child.close(0)
   })
+})
+
+// 主进程已开始启动，renderer 晚到或重载仍须收到同一次结果，失败不自动重试。
+describe('桌面前端只连接已有后端', () => {
+  it.each(['development', 'managed'])('%s 不安装或接管外部后端', async mode => {
+    process.argv.push('--connect-existing-backend')
+    expect(getRendererEnvironmentArguments()).toContain('--auto-mas-backend-ownership=external')
+    process.env[RUNTIME_MODE_ENV] = mode
+    vi.resetModules()
+    ipcHandlers.clear()
+    const handlers = await import('../ipc/initializationHandlers')
+    handlers.registerInitializationHandlers(new BrowserWindow())
+    expect(
+      await handlers.startDesktopStartup({ version: '5.5.0-beta.3', autoUpdate: true })
+    ).toMatchObject({ success: true })
+
+    const event = { sender: { isDestroyed: () => false, send: vi.fn() } }
+    for (const channel of [
+      'backend-start',
+      'backend-stop',
+      'backend-restart',
+      'initialize',
+      'install-python',
+      'pull-repository',
+      'install-dependencies',
+      'update-runtime-binary',
+      'update-backend-via-runtime',
+    ]) {
+      const result = await Promise.resolve()
+        .then(() => ipcHandlers.get(channel)?.(event))
+        .catch((error: Error) => ({ success: false, error: error.message }))
+      expect(result, channel).toSatisfy(
+        (value: { success?: boolean; status?: string }) =>
+          value.success === false || value.status === 'failed'
+      )
+    }
+    expect(await ipcHandlers.get('check-runtime-backend-update')?.()).toMatchObject({
+      staged: false,
+    })
+    expect(await ipcHandlers.get('check-runtime-binary-update')?.()).toMatchObject({
+      status: 'skipped',
+    })
+    expect(await ipcHandlers.get('backend-status')?.()).toMatchObject({
+      isRunning: true,
+      runtimeSupervised: false,
+    })
+    expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'local')).toBe(
+      'http://127.0.0.1:36164'
+    )
+    fetchMock.mockRejectedValue(new Error('backend offline'))
+    expect(await ipcHandlers.get('backend-status')?.()).toMatchObject({ isRunning: false })
+    await handlers.stopDesktopStartup(true)
+    expect(spawnMock).not.toHaveBeenCalled()
+    expect(killAllMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('关闭时收口仍在运行的 Runtime 命令', () => {
+  it.each(['no-close', 'kill-error'])(
+    '监督进程 %s 时，第二次清理仍保留并处理同一进程',
+    async fault => {
+      process.env[RUNTIME_MODE_ENV] = 'development'
+      process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+      mockSpawn()
+      const service = new InitializationService(appRoot)
+      const startup = service.startDesktopStartup({
+        version: '5.5.0-beta.3',
+        initializedVersion: '5.5.0-beta.3',
+        autoUpdate: false,
+      })
+      const child = await passEnvironmentEnsure()
+      child.stdout.feed(helloLine + runningStateLine)
+      expect(await startup).toMatchObject({ success: true })
+      // 注入进程边界故障：结束请求已发出，但操作系统未交付 close，不能据此认定退出。
+      const kill = vi.fn(() => {
+        if (fault === 'kill-error') {
+          child.emit('error', Object.assign(new Error('kill denied'), { code: 'EPERM' }))
+          return false
+        }
+        child.killed = true
+        return true
+      })
+      child.kill = kill
+      vi.useFakeTimers()
+      try {
+        const first = service.stopDesktopStartup().then(
+          () => null,
+          (error: unknown) => error
+        )
+        await vi.advanceTimersByTimeAsync(40_000)
+        expect(await first).toBeInstanceOf(Error)
+        const firstAttempts = kill.mock.calls.length
+
+        const final = service.stopDesktopStartup(true).then(
+          () => null,
+          (error: unknown) => error
+        )
+        await vi.advanceTimersByTimeAsync(40_000)
+        expect(await final).toBeInstanceOf(Error)
+        expect(kill.mock.calls.length).toBeGreaterThan(firstAttempts)
+        expect(service.getBackendService().getStatus().isRunning).toBe(true)
+        expect(spawnMock).toHaveBeenCalledTimes(2)
+
+        child.close(null, 'SIGKILL')
+        await service.stopDesktopStartup(true)
+        expect(service.getBackendService().getStatus().isRunning).toBe(false)
+      } finally {
+        child.close(1)
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it.each(['startup', 'repair', 'update'])(
+    '%s 提交后迟到取消保留真实结果并禁止重启后端',
+    async entry => {
+      process.env[RUNTIME_MODE_ENV] = 'managed'
+      process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+      mockSpawn()
+      vi.resetModules()
+      ipcHandlers.clear()
+      const handlers = await import('../ipc/initializationHandlers')
+      handlers.registerInitializationHandlers(new BrowserWindow())
+      const event = { sender: { isDestroyed: () => false, send: vi.fn() } }
+      const work = Promise.resolve(
+        entry === 'startup'
+          ? handlers.startDesktopStartup({ version: '5.5.0-beta.3', autoUpdate: true })
+          : entry === 'repair'
+            ? ipcHandlers.get('install-dependencies')?.(event)
+            : ipcHandlers.get('update-backend-via-runtime')?.(event, '5.5.0-beta.4')
+      )
+      const child = await waitForSpawn()
+      const lines = fixtureLines('bootstrap-success.ndjson')
+      child.stdout.feed(lines[0])
+      const firstStop = handlers.stopDesktopStartup()
+      const finalStop = handlers.stopDesktopStartup(true)
+      await vi.waitFor(() => expect(child.stdin.chunks.join('')).toContain('cancel'))
+      expect(child.killed).toBe(false)
+      child.stdout.feed(lines.slice(1).join(''))
+      child.close(0)
+      const result = await work
+      await Promise.all([firstStop, finalStop])
+      expect(result).toMatchObject({ success: entry === 'repair' })
+      if (entry === 'update') expect(result).toMatchObject({ phase: 'restart', cancelled: true })
+      expect(child.killed).toBe(false)
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('无法确认进程退出时有界报错，保留关闭状态供最终清理重试', async () => {
+    process.env[RUNTIME_MODE_ENV] = 'managed'
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    mockSpawn()
+    const service = new InitializationService(appRoot)
+    const work = service.startDesktopStartup({ version: '5.5.0-beta.3', autoUpdate: true })
+    const child = await waitForSpawn()
+    child.stdout.feed(fixtureLines('bootstrap-success.ndjson')[0])
+    child.kill = () => {
+      child.killed = true
+      return true
+    }
+    vi.useFakeTimers()
+    const stop = service.stopDesktopStartup(true).then(
+      () => null,
+      (error: unknown) => error
+    )
+    try {
+      await vi.advanceTimersByTimeAsync(70_000)
+      expect(await stop).toBeInstanceOf(Error)
+      expect(() => service.resetDesktopStartup()).toThrow()
+      expect(child.exitCode).toBeNull()
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+    } finally {
+      child.close(1)
+      vi.useRealTimers()
+      await work
+    }
+  })
+
+  it.each(['startup', 'repair', 'update'])('%s 不响应取消时有界退出且不遗留命令', async entry => {
+    process.env[RUNTIME_MODE_ENV] = 'managed'
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    mockSpawn()
+    vi.resetModules()
+    ipcHandlers.clear()
+    const handlers = await import('../ipc/initializationHandlers')
+    handlers.registerInitializationHandlers(new BrowserWindow())
+    const event = { sender: { isDestroyed: () => false, send: vi.fn() } }
+    const work = Promise.resolve(
+      entry === 'startup'
+        ? handlers.startDesktopStartup({ version: '5.5.0-beta.3', autoUpdate: true })
+        : entry === 'repair'
+          ? ipcHandlers.get('install-dependencies')?.(event)
+          : ipcHandlers.get('update-backend-via-runtime')?.(event, '5.5.0-beta.4')
+    )
+    const child = await waitForSpawn()
+    child.stdout.feed(fixtureLines('bootstrap-success.ndjson')[0])
+    vi.useFakeTimers()
+    let stopped = false
+    const stop = handlers.stopDesktopStartup(true).then(() => {
+      stopped = true
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(70_000)
+      expect(stopped).toBe(true)
+      expect(child.killed).toBe(true)
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+    } finally {
+      child.close(1)
+      vi.useRealTimers()
+      await Promise.allSettled([work, stop])
+    }
+  })
+})
+
+describe('主进程拥有两种模式的启动生命周期', () => {
+  it.each(['development', 'managed'])('%s 窗口请求在后端退出后恢复真实监督', async mode => {
+    process.env[RUNTIME_MODE_ENV] = mode
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    mockSpawn()
+    vi.resetModules()
+    ipcHandlers.clear()
+    const handlers = await import('../ipc/initializationHandlers')
+    const window = new BrowserWindow()
+    handlers.registerInitializationHandlers(window)
+    const initial = handlers.startDesktopStartup({
+      version: '5.5.0-beta.3',
+      initializedVersion: '5.5.0-beta.3',
+      autoUpdate: false,
+    })
+    const child =
+      mode === 'development' ? await passEnvironmentEnsure() : await passManagedPreparation()
+    child.stdout.feed(helloLine + runningStateLine)
+    expect(await initial).toMatchObject({ success: true })
+    const event = { sender: window.webContents }
+    expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'local')).toBe(
+      'http://127.0.0.1:36163'
+    )
+    expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'websocket')).toBe(
+      'ws://127.0.0.1:36163'
+    )
+    const start = ipcHandlers.get('backend-start')
+    expect(start).toBeDefined()
+    expect(await start?.({ sender: window.webContents })).toMatchObject({ success: true })
+    child.close(1)
+    const backend = handlers.getBackendService()
+    await vi.waitFor(() => expect(backend.getStatus().isRunning).toBe(false))
+
+    const recovered = start?.({ sender: window.webContents })
+    const offset = mode === 'development' ? 2 : 3
+    const restarted =
+      mode === 'development'
+        ? await passEnvironmentEnsure(offset)
+        : await passManagedPreparation(offset)
+    restarted.stdout.feed(helloLine + runningStateLine)
+    expect(await recovered).toMatchObject({ success: true })
+    expect(backend.getStatus().isRunning).toBe(true)
+    const stopped = ipcHandlers.get('backend-stop')?.()
+    await vi.waitFor(() => expect(restarted.stdin.chunks.join('')).toContain('shutdown'))
+    restarted.stdout.feed(stoppedResultLine)
+    restarted.close(0)
+    expect(await stopped).toMatchObject({ success: true })
+    expect(backend.getStatus().isRunning).toBe(false)
+  })
+
+  it.each(['development', 'managed'])('%s 在窗口接入前启动并复用就绪结果', async mode => {
+    process.env[RUNTIME_MODE_ENV] = mode
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    mockSpawn()
+    const service = new InitializationService(appRoot)
+    const preferences = {
+      version: '5.5.0-beta.3',
+      initializedVersion: '5.5.0-beta.3',
+      autoUpdate: false,
+    }
+    const pending = service.startDesktopStartup(preferences)
+    expect(service.getDesktopStartupSnapshot()).toMatchObject({
+      runtimeMode: mode,
+      state: 'running',
+    })
+    expect(() => service.resetDesktopStartup()).toThrow('启动尚未结束')
+    const child =
+      mode === 'development' ? await passEnvironmentEnsure() : await passManagedPreparation()
+    child.stdout.feed(helloLine + runningStateLine)
+    expect(await pending).toMatchObject({ success: true })
+    expect(service.getBackendService().getStatus().isRunning).toBe(true)
+    expect(service.getDesktopStartupSnapshot()?.state).toBe('ready')
+    expect(service.startDesktopStartup(preferences)).toBe(pending)
+    expect(spawnMock).toHaveBeenCalledTimes(mode === 'development' ? 2 : 3)
+    child.stdout.feed(stoppedResultLine)
+    child.close(0)
+  })
+
+  it.each(['development', 'managed'])('%s 准备过程中关闭不再拉起后端', async mode => {
+    process.env[RUNTIME_MODE_ENV] = mode
+    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+    mockSpawn()
+    const service = new InitializationService(appRoot)
+    const pending = service.startDesktopStartup({
+      version: '5.5.0-beta.3',
+      initializedVersion: '5.5.0-beta.3',
+      autoUpdate: false,
+    })
+    const child = await waitForSpawn()
+    child.stdout.feed(fixtureLines('environment-ensure.ndjson')[0])
+    const stopped = service.stopDesktopStartup(true)
+    await vi.waitFor(() =>
+      expect(child.killed || child.stdin.chunks.join('').includes('cancel')).toBe(true)
+    )
+    child.stdout.feed(
+      line({
+        ...base,
+        type: 'result',
+        sequence: 9,
+        success: false,
+        code: 'OPERATION_CANCELLED',
+        stage: 'environment.ensure',
+        status: 'cancelled',
+        message: 'cancelled',
+        retryable: true,
+        remediation: [],
+      })
+    )
+    child.close(0)
+    expect(await pending).toMatchObject({ success: false })
+    await stopped
+    expect(service.getBackendService().getStatus().isRunning).toBe(false)
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+it('managed 首次启动先完成环境准备，窗口晚到可读取各阶段结果', async () => {
+  process.env[RUNTIME_MODE_ENV] = 'managed'
+  process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
+  mockSpawn()
+  vi.resetModules()
+  ipcHandlers.clear()
+  const handlers = await import('../ipc/initializationHandlers')
+  const window = new BrowserWindow()
+  handlers.registerInitializationHandlers(window)
+  const pending = handlers.startDesktopStartup({ version: '5.5.0-beta.3', autoUpdate: false })
+  const prepare = await waitForSpawn(0)
+  expect(spawnedArgs(0)).toContain('bootstrap')
+  expect(handlers.getBackendService().getStatus().isRunning).toBe(false)
+  prepare.stdout.feed(fixtureLines('bootstrap-success.ndjson').join(''))
+  prepare.close(0)
+  for (const index of [1, 2]) {
+    const child = await waitForSpawn(index)
+    child.stdout.feed(fixtureLines('bootstrap-success.ndjson').join(''))
+    child.close(0)
+  }
+  const backend = await waitForSpawn(3)
+  backend.stdout.feed(helloLine + runningStateLine)
+  expect(await pending).toMatchObject({ success: true })
+  expect(ipcHandlers.get('desktop-startup-status')?.()).toMatchObject({
+    runtimeMode: 'managed',
+    fullInitialization: true,
+    flowKind: 'first-run',
+    state: 'ready',
+  })
+  expect(window.webContents.send).toHaveBeenCalledWith(
+    'initialization-progress',
+    expect.objectContaining({ stage: 'backend', status: 'completed' })
+  )
+  backend.stdout.feed(stoppedResultLine)
+  backend.close(0)
+})
+
+it('环境变更进行中拒绝第二次操作，完成后允许显式恢复', async () => {
+  const service = new InitializationService(appRoot)
+  let finish: (value: string) => void = () => undefined
+  const gate = new Promise<string>(resolve => {
+    finish = resolve
+  })
+  const pending = service.runEnvironmentOperation(() => gate)
+  try {
+    await expect(service.runEnvironmentOperation(async () => 'second')).rejects.toThrow(
+      '运行环境操作尚未结束'
+    )
+  } finally {
+    finish('completed')
+    await pending
+  }
+  expect(await service.runEnvironmentOperation(async () => 'recovered')).toBe('recovered')
+})
+
+it.each([false, true])('启动前使用当前环境默认端点，支持自定义端口 packaged=%s', async packaged => {
+  appState.isPackaged = packaged
+  vi.resetModules()
+  ipcHandlers.clear()
+  const handlers = await import('../ipc/initializationHandlers')
+  const window = new BrowserWindow()
+  handlers.registerInitializationHandlers(window)
+  const event = { sender: window.webContents }
+  const port = packaged ? 36163 : 36164
+  expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'local')).toBe(
+    `http://127.0.0.1:${port}`
+  )
+  vi.stubEnv('AUTO_MAS_HTTP_PORT', '36184')
+  expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'local')).toBe('http://127.0.0.1:36184')
+  expect(await ipcHandlers.get('get-api-endpoint')?.(event, 'websocket')).toBe(
+    'ws://127.0.0.1:36184'
+  )
 })

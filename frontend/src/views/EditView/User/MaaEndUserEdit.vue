@@ -5,19 +5,19 @@
       :open="showMaaEndConfigMask"
       :icon="SettingOutlined"
       :title="maaEndConfigMaskTitle"
-      :description="`${maaEndConfigMaskDesc}\n${t('edit.clickSaveConfigurationWhen')}`"
+      :description="`${maaEndConfigMaskDesc}\n${t('core.edit.clickSaveConfigurationWhen')}`"
     >
       <template #actions>
         <a-button v-if="maaEndTaskId" type="primary" size="large" @click="handleSaveMaaEndConfig">
-          {{ t('edit.saveConfiguration') }}
+          {{ t('core.edit.saveConfiguration') }}
         </a-button>
       </template>
     </GuiSessionMask>
     <GuiSessionMask
       :open="showMaaEndViewMask"
       :icon="EyeOutlined"
-      :title="t('edit.maaendViewingTitle')"
-      :description="`${t('edit.maaendViewingDesc')}\n${t('edit.maaendViewingDesc2')}`"
+      :title="t('core.edit.maaendViewingTitle')"
+      :description="`${t('core.edit.maaendViewingDesc')}\n${t('core.edit.maaendViewingDesc2')}`"
     >
       <template #actions>
         <a-button
@@ -27,7 +27,7 @@
           :loading="stoppingMaaEndConfig"
           @click="handleCloseMaaEndView"
         >
-          {{ t('edit.maaendViewClose') }}
+          {{ t('core.edit.maaendViewClose') }}
         </a-button>
       </template>
     </GuiSessionMask>
@@ -39,7 +39,7 @@
       :user-id="userId"
       :user-name="formData.userName"
       :saving="isSaving"
-      @handle-cancel="handleCancel"
+      @cancel="handleCancel"
     />
 
     <ConfigLockPanel :script-id="scriptId" content-class="user-edit-content">
@@ -52,11 +52,11 @@
           class="config-form"
         >
           <a-card id="section-source" class="section-card">
-            <template #title>{{ t('edit.configurationSource') }}</template>
+            <template #title>{{ t('core.edit.configurationSource') }}</template>
             <template #extra>
               <a-button @click="openRestoreModal">
                 <template #icon><HistoryOutlined /></template>
-                {{ t('edit.configRestoreTitle') }}
+                {{ t('core.edit.configRestoreTitle') }}
               </a-button>
             </template>
             <ConfigSourceSection
@@ -78,18 +78,18 @@
           </a-card>
 
           <a-card id="section-basic" class="section-card">
-            <template #title>{{ t('edit.basicInfo') }}</template>
+            <template #title>{{ t('core.edit.basicInfo') }}</template>
             <BasicInfoSection
               v-model:form-data="formData"
               :loading="loading"
               :resource-options="resourceOptions"
-              :show-resource="controllerProtocol === 'Adb' && controllerType !== 'CloudADB'"
+              :show-resource="resourceOptions.length > 0 && controllerType !== 'CloudADB'"
               @save="handleFieldSave"
             />
           </a-card>
 
           <section v-if="formData.Info.IfQuickConfig" id="section-tasks">
-            <h2 class="section-heading">{{ t('edit.taskConfiguration') }}</h2>
+            <h2 class="section-heading">{{ t('core.edit.taskConfiguration') }}</h2>
             <TaskConfigSection
               :form-data="formData"
               :loading="loading"
@@ -99,7 +99,7 @@
             />
 
             <a-collapse id="section-limits" class="optional-section" :bordered="false">
-              <a-collapse-panel key="limits" :header="t('edit.maaEndDailyOnceTasks')">
+              <a-collapse-panel key="limits" :header="t('core.edit.maaEndDailyOnceTasks')">
                 <DailyOnceSection
                   :value="formData.Task.DailyOnceTasks"
                   :loading="loading"
@@ -114,6 +114,7 @@
             :form-data="formData"
             :loading="loading"
             :inventory="inventoryOptions"
+            :crisis-drills-options="crisisDrillsOptions"
             :essence-location-options="essenceLocationOptions"
             :essence-menu-options="essenceMenuOptions"
             :essence-target-weapon-groups="essenceTargetWeaponGroups"
@@ -128,7 +129,7 @@
           />
 
           <a-card v-if="formData.Info.IfQuickConfig" id="section-collect" class="section-card">
-            <template #title>{{ t('edit.maaEndAutoCollectConfig') }}</template>
+            <template #title>{{ t('core.edit.maaEndAutoCollectConfig') }}</template>
             <AutoCollectConfigSection
               :groups="autoCollectGroups"
               :options-loading="maaEndOptionsLoading"
@@ -139,7 +140,7 @@
           </a-card>
 
           <a-card v-if="formData.Info.IfQuickConfig" id="section-delivery" class="section-card">
-            <template #title>{{ t('edit.maaEndDeliveryConfig') }}</template>
+            <template #title>{{ t('core.edit.maaEndDeliveryConfig') }}</template>
             <DeliveryConfigSection
               :form-data="formData"
               :loading="loading"
@@ -148,7 +149,7 @@
           </a-card>
 
           <a-collapse id="section-script" class="optional-section" :bordered="false">
-            <a-collapse-panel key="script" :header="t('comp.extraScripts')">
+            <a-collapse-panel key="script" :header="t('core.comp.extraScripts')">
               <ExtraScriptSection
                 v-model:form-data="formData"
                 :loading="loading"
@@ -159,7 +160,7 @@
           </a-collapse>
 
           <a-collapse id="section-notify" class="optional-section" :bordered="false">
-            <a-collapse-panel key="notify" :header="t('edit.notificationSettings')">
+            <a-collapse-panel key="notify" :header="t('core.edit.notificationSettings')">
               <UserNotifyConfig
                 v-model="formData.Notify"
                 :loading="loading"
@@ -182,15 +183,15 @@
       :script-name="MAAEND_DISPLAY_NAME"
       :targets="restoreTargets"
       :api="restoreApi"
-      :script-desc="t('edit.maaendConfigRestoreScriptDesc')"
+      :script-desc="t('core.edit.maaendConfigRestoreScriptDesc')"
       :on-restored="handleRestored"
       :on-detail="handleRestoreView"
     >
       <!-- mas 备份为快速配置侧车、native 备份为 mxu 配置摘要，共用文件集插槽 -->
       <template #preview="{ raw }">
-        <a-empty
+        <NoData
           v-if="!previewFiles(raw).length"
-          :description="t('edit.configRestorePreviewEmpty')"
+          :description="t('core.edit.configRestorePreviewEmpty')"
         />
         <div v-else>
           <template v-for="f in previewFiles(raw)" :key="f.name">
@@ -216,11 +217,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import { EyeOutlined, HistoryOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import type { FormInstance, Rule } from 'ant-design-vue/es/form'
-import type { ComboBoxItem } from '@/api'
 import { useUserApi } from '@/composables/useUserApi'
 import { useScriptApi } from '@/composables/useScriptApi'
 import { useMaaEndGuiSession } from '@/composables/useMaaEndGuiSession'
-import type { MaaEndEssenceTargetGroup } from '@/utils/maaEndProtocolSpace'
 import { buildRestoreConfirm } from '@/utils/configRestoreMode'
 
 import MaaEndUserEditHeader from '@/views/MaaEndUserEdit/MaaEndUserEditHeader.vue'
@@ -228,9 +227,9 @@ import BasicInfoSection from '@/views/MaaEndUserEdit/BasicInfoSection.vue'
 import DailyOnceSection from '@/views/MaaEndUserEdit/DailyOnceSection.vue'
 import ConfigSourceSection from '@/views/MaaEndUserEdit/ConfigSourceSection.vue'
 import DeliveryConfigSection from '@/views/MaaEndUserEdit/DeliveryConfigSection.vue'
-import type { MaaEndAutoCollectGroup, MaaEndInventoryOptions } from '@/api'
 import AutoCollectConfigSection from '@/views/MaaEndUserEdit/AutoCollectConfigSection.vue'
 import { getDefaultMaaEndUserData } from '@/views/MaaEndUserEdit/userDefaults'
+import { useMaaEndUserOptions } from '@/views/MaaEndUserEdit/useMaaEndUserOptions'
 import MaaEndSanitySection from '@/views/MaaEndUserEdit/MaaEndSanitySection.vue'
 import TaskConfigSection from '@/views/MaaEndUserEdit/TaskConfigSection.vue'
 import UserNotifyConfig from '@/components/UserNotifyConfig.vue'
@@ -246,7 +245,7 @@ const logger = window.electronAPI.getLogger('MaaEnd用户编辑')
 const router = useRouter()
 const route = useRoute()
 const { addUser, updateUser, getUsers, error: userError } = useUserApi()
-const { getScript, getMaaEndOptions, importScriptConfigFile } = useScriptApi()
+const { getScript, importScriptConfigFile } = useScriptApi()
 const {
   maaEndConfigLoading,
   maaEndTaskId,
@@ -263,26 +262,34 @@ const isInitializing = ref(true)
 const isSaving = ref(false)
 // 保存请求不再驱动整页 loading，避免每次自动保存都让表单快速闪动。
 const loading = computed(() => isInitializing.value)
-const maaEndOptionsLoading = ref(false)
-const maaEndOptionsLoaded = ref(false)
 
 const scriptId = route.params.scriptId as string
 let userId = route.params.userId as string
 const isEdit = ref(!!userId)
-const { configLocked } = useScriptConfigLock(() => scriptId)
+const { configLocked } = useScriptConfigLock(() => ({ scriptId, userId }))
 const scriptName = ref('')
 const scriptPath = ref('')
 const controllerType = ref<string | null>(null)
-const controllerProtocol = ref<string | null>(null)
-const presetSupported = ref(true)
+const {
+  maaEndOptionsLoading,
+  maaEndOptionsLoaded,
+  controllerProtocol,
+  presetSupported,
+  resourceOptions,
+  crisisDrillsOptions,
+  essenceLocationOptions,
+  essenceMenuOptions,
+  autoCollectGroups,
+  inventoryOptions,
+  essenceTargetWeaponGroups,
+  loadMaaEndOptions,
+} = useMaaEndUserOptions(
+  scriptId,
+  () => scriptPath.value,
+  () => controllerType.value
+)
 
 const maaEndImportLoading = ref(false)
-const resourceOptions = [{ label: '官服', value: '官服' }]
-const essenceLocationOptions = ref<ComboBoxItem[]>([])
-const essenceMenuOptions = ref<ComboBoxItem[]>([])
-const autoCollectGroups = ref<MaaEndAutoCollectGroup[]>([])
-const inventoryOptions = ref<MaaEndInventoryOptions | null>(null)
-const essenceTargetWeaponGroups = ref<MaaEndEssenceTargetGroup[]>([])
 
 interface FieldChange {
   key: string
@@ -305,7 +312,7 @@ const restoreFailedFieldSaves = (changes: Array<[string, any]>) => {
 const reportFieldSaveFailure = () => {
   const errorMsg = userError.value
   if (!errorMsg) {
-    message.error(t('edit.couldNotSaveUser'))
+    message.error(t('core.edit.couldNotSaveUser'))
   }
   logger.error(`保存用户字段失败: ${errorMsg || '用户 API 未返回成功'}`)
 }
@@ -319,20 +326,20 @@ const formData = reactive({
 // 原生来源直接用 MaaEnd 原有配置，在 MaaEnd 里改，MAS 不给配置入口，走不到这里。
 const maaEndConfigMaskTitle = computed(() =>
   formData.Info.Base === 'independent'
-    ? t('scripts.mask.maaEndUserTitle')
-    : t('scripts.mask.maaEndScriptTitle')
+    ? t('core.scripts.mask.maaEndUserTitle')
+    : t('core.scripts.mask.maaEndScriptTitle')
 )
 
 const maaEndConfigMaskDesc = computed(() =>
   formData.Info.Base === 'independent'
-    ? t('scripts.mask.maaEndUserDesc', { name: formData.Info.Name || '' })
-    : t('scripts.mask.maaEndScriptDesc')
+    ? t('core.scripts.mask.maaEndUserDesc', { name: formData.Info.Name || '' })
+    : t('core.scripts.mask.maaEndScriptDesc')
 )
 
 const rules = computed<Record<string, Rule[]>>(() => ({
   userName: [
-    { required: true, message: t('edit.enterUsername'), trigger: 'blur' },
-    { min: 1, max: 50, message: t('edit.usernameMustBe12'), trigger: 'blur' },
+    { required: true, message: t('core.edit.enterUsername'), trigger: 'blur' },
+    { min: 1, max: 50, message: t('core.edit.usernameMustBe12'), trigger: 'blur' },
   ],
 }))
 
@@ -447,26 +454,6 @@ const loadScriptInfo = async () => {
   }
 }
 
-const loadMaaEndOptions = async () => {
-  if (!scriptPath.value.trim()) return
-  maaEndOptionsLoading.value = true
-  try {
-    const response = await getMaaEndOptions(scriptId)
-    if (response?.code === 200) {
-      autoCollectGroups.value = response.autoCollectGroups ?? []
-      inventoryOptions.value = response.inventory ?? null
-      essenceLocationOptions.value = response.essenceLocations
-      essenceMenuOptions.value = response.essenceMenus ?? []
-      essenceTargetWeaponGroups.value = response.essenceTargetWeaponGroups ?? []
-      controllerProtocol.value = response.controllerTypes[controllerType.value ?? ''] ?? null
-      presetSupported.value = controllerProtocol.value === 'Win32'
-      maaEndOptionsLoaded.value = true
-    }
-  } finally {
-    maaEndOptionsLoading.value = false
-  }
-}
-
 const normalizeQuickConfig = async () => {
   if (!userId) return
 
@@ -486,17 +473,17 @@ const loadUserData = async () => {
   try {
     const userResponse = await getUsers(scriptId, userId)
     if (!userResponse || userResponse.code !== 200) {
-      throw new Error('加载用户失败')
+      throw new Error('加载账号失败')
     }
 
     const userIndex = userResponse.index.find((index: any) => index.uid === userId)
     if (!userIndex || !userResponse.data[userId]) {
-      throw new Error('用户不存在')
+      throw new Error('账号不存在')
     }
 
     const userData = userResponse.data[userId] as any
     if (userIndex.type !== 'MaaEndUserConfig') {
-      throw new Error('用户类型不匹配')
+      throw new Error('账号类型不匹配')
     }
 
     Object.assign(formData, {
@@ -510,7 +497,7 @@ const loadUserData = async () => {
     formData.userName = formData.Info.Name || ''
   } catch (error) {
     if (!userError.value)
-      message.error(error instanceof Error ? error.message : t('apiErrors.userListFailed'))
+      message.error(error instanceof Error ? error.message : t('core.apiErrors.userListFailed'))
     router.push('/scripts')
   }
 }
@@ -520,7 +507,7 @@ const handleMaaEndConfig = async () => {
   if (!userId) return
   // 先完成自动保存，确保配置会话沿用界面当前选择的来源。
   if (!(await handleFieldSave('Info.Base', formData.Info.Base))) return
-  await startSession(userId)
+  await startSession(userId, false, 'user')
 }
 
 const handleSaveMaaEndConfig = () => {
@@ -546,7 +533,7 @@ const handleImportMaaEndConfig = async () => {
       throw new Error(response.message || '导入脚本配置文件失败')
     }
     const importTarget = formData.Info.Base === 'shared' ? '共享配置' : '独立配置'
-    message.success(t('edit.importedP0ConfigurationFile', { p0: importTarget }))
+    message.success(t('core.edit.importedP0ConfigurationFile', { p0: importTarget }))
   } catch (error) {
     message.error(error instanceof Error ? error.message : '导入脚本配置文件失败')
   } finally {
@@ -617,8 +604,8 @@ const handleRestoreView = (
     const { title, paragraphs } = buildRestoreConfirm(
       t,
       {
-        title: t('edit.configRestoreDetailView'),
-        desc: t('edit.configRestoreDetailConfirm', { script: MAAEND_DISPLAY_NAME }),
+        title: t('core.edit.configRestoreDetailView'),
+        desc: t('core.edit.configRestoreDetailConfirm', { script: MAAEND_DISPLAY_NAME }),
       },
       item.base,
       currentMode
@@ -632,11 +619,11 @@ const handleRestoreView = (
         )
       ),
       okType: 'danger',
-      okText: t('edit.configRestoreConfirmOk'),
-      cancelText: t('edit.cancel'),
+      okText: t('core.edit.configRestoreConfirmOk'),
+      cancelText: t('core.edit.cancel'),
       onOk: async () => {
         if (configLocked.value) {
-          message.error(t('edit.configLocked'))
+          message.error(t('core.edit.configLocked'))
           resolve(false)
           return
         }
@@ -646,20 +633,20 @@ const handleRestoreView = (
           // 后端失败走 HTTP 200 + body code=400，须显式检查返回体：备份不存在/
           // 路径未设置等抛错若被吞掉，会照常关弹窗并打开查看会话
           if (resp.code !== 200) {
-            throw new Error(resp.message || t('edit.configRestoreFailed'))
+            throw new Error(resp.message || t('core.edit.configRestoreFailed'))
           }
           restoreOpen.value = false
           if (target === 'mas') {
             // 恢复后重拉表单：后端 UserData 已回填，不重拉会让旧表单值在
             // 下次保存时整块写回、覆盖恢复结果（对齐一键恢复 handleRestored）
             await loadUserData()
-            await startSession(userId, true)
+            await startSession(userId, true, 'user')
           } else {
-            await startSession(scriptId, true)
+            await startSession(scriptId, true, 'script')
           }
           resolve(true)
         } catch (e) {
-          message.error(e instanceof Error ? e.message : t('edit.configRestoreFailed'))
+          message.error(e instanceof Error ? e.message : t('core.edit.configRestoreFailed'))
           resolve(false)
         }
       },
@@ -692,7 +679,7 @@ onMounted(async () => {
       isEdit.value = true
       await normalizeQuickConfig()
     } else {
-      if (!userError.value) message.error(t('edit.couldNotCreateUser'))
+      if (!userError.value) message.error(t('core.edit.couldNotCreateUser'))
       router.push('/scripts')
       return
     }

@@ -1,11 +1,11 @@
 <script setup lang="ts">
 /**
- * 魔改 AVD 根目录的「模拟器更新」：当前 / 最新版本，一个按钮，进度和结果。
+ * ModAVD 根目录的「模拟器更新」：当前 / 最新版本，一个按钮，进度和结果。
  *
  * 按钮照 MFW 项目更新的做法：打开时不自动查，先显示「检查更新」；点了强制查一次（不走缓存、不带 CDK），
  * 查到新版本按钮变成「更新到 …」，再点才更新；已是最新、查失败时仍是「检查更新」。已经下好一版时直接
  * 显示「换上已下载好的 …」。点更新：有实例开着（或正在开机）就提示先关掉，什么都不动；没有时先确认
- * 「更新期间不会启动用到这个魔改 AVD 的脚本和实例」，再让后端开始（下载、核对、换上一次做完）。进度由
+ * 「更新期间不会启动用到这个 ModAVD 的脚本和实例」，再让后端开始（下载、核对、换上一次做完）。进度由
  * 后端经 WebSocket 推，操作结束后重新取一次状态。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -87,7 +87,7 @@ const refresh = async () => {
     status.value = next
     if (!next.busy) progress.value = null
   } catch (error) {
-    logger.warn(`读取魔改 AVD 更新状态失败 (${props.root}): ${describe(error)}`)
+    logger.warn(`读取 ModAVD 更新状态失败 (${props.root}): ${describe(error)}`)
   } finally {
     schedulePoll()
   }
@@ -125,7 +125,7 @@ const start = async () => {
     const response = await api.update(props.root)
     if (!response.ok) message.warning(response.message)
   } catch (error) {
-    logger.error(`魔改 AVD 更新失败 (${props.root}): ${describe(error)}`)
+    logger.error(`ModAVD 更新失败 (${props.root}): ${describe(error)}`)
     message.error(describe(error))
   } finally {
     acting.value = false
@@ -149,15 +149,17 @@ const run = async () => {
   if (disposed || root !== props.root) return
   status.value = fresh
   if (fresh.runningInstances) {
-    message.warning(t('emulator2.avd.update.instancesRunning', { count: fresh.runningInstances }))
+    message.warning(
+      t('core.emulator2.avd.update.instancesRunning', { count: fresh.runningInstances })
+    )
     return
   }
   if (!canUpdate(fresh)) return
   Modal.confirm({
-    title: t('emulator2.avd.update.confirmTitle'),
-    content: t('emulator2.avd.update.confirmContent'),
-    okText: t('emulator2.avd.update.confirmOk'),
-    cancelText: t('emulator.cancel'),
+    title: t('core.emulator2.avd.update.confirmTitle'),
+    content: t('core.emulator2.avd.update.confirmContent'),
+    okText: t('core.emulator2.avd.update.confirmOk'),
+    cancelText: t('core.emulator.cancel'),
     onOk: start,
   })
 }
@@ -187,7 +189,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="avd-update">
-    <h4 class="block-title">{{ t('emulator2.avd.update.title') }}</h4>
+    <h4 class="block-title">{{ t('core.emulator2.avd.update.title') }}</h4>
     <div v-if="!status" class="update-loading">
       <a-spin :spinning="api.loading.value" />
     </div>
@@ -202,31 +204,33 @@ onBeforeUnmount(() => {
         v-if="status.belowMinimum"
         type="error"
         show-icon
-        :message="t('emulator2.avd.update.belowMinimum', { current, minimum })"
+        :message="t('core.emulator2.avd.update.belowMinimum', { current, minimum })"
       />
       <div class="version-row">
-        <span>{{ t('emulator2.avd.update.current') }}：{{ current || '—' }}</span>
+        <span>{{ t('core.emulator2.avd.update.current') }}：{{ current || '—' }}</span>
         <span>
-          {{ t('emulator2.avd.update.latest') }}：{{
-            (checked && latest) || t('emulator2.avd.update.notChecked')
+          {{ t('core.emulator2.avd.update.latest') }}：{{
+            (checked && latest) || t('core.emulator2.avd.update.notChecked')
           }}
           <a-tag
             v-if="checked && !status.checkError && status.latestVersion && !status.updateAvailable"
             color="success"
             class="version-tag"
           >
-            {{ t('emulator2.avd.update.upToDate') }}
+            {{ t('core.emulator2.avd.update.upToDate') }}
           </a-tag>
         </span>
       </div>
       <div v-if="checked && status.checkError" class="update-error">
-        {{ t('emulator2.avd.update.checkFailed', { reason: status.checkError }) }}
+        {{ t('core.emulator2.avd.update.checkFailed', { reason: status.checkError }) }}
       </div>
       <a-alert
         v-if="checked && status.requiredAutoMas"
         type="warning"
         show-icon
-        :message="t('emulator2.avd.update.requiredAutoMas', { version: status.requiredAutoMas })"
+        :message="
+          t('core.emulator2.avd.update.requiredAutoMas', { version: status.requiredAutoMas })
+        "
       />
       <div v-if="running" class="update-progress">
         <div class="progress-text">
@@ -242,13 +246,13 @@ onBeforeUnmount(() => {
       <a-alert v-else-if="resultType" :type="resultType" show-icon :message="shown?.message" />
       <div class="update-actions">
         <a-button v-if="button === 'check'" :loading="checking" @click="check">
-          {{ t('emulator2.avd.update.check') }}
+          {{ t('core.emulator2.avd.update.check') }}
         </a-button>
         <a-button v-else-if="button" type="primary" :loading="acting" @click="run">
           {{
             button === 'install'
-              ? t('emulator2.avd.update.install', { version: prepared })
-              : t('emulator2.avd.update.update', { version: latest })
+              ? t('core.emulator2.avd.update.install', { version: prepared })
+              : t('core.emulator2.avd.update.update', { version: latest })
           }}
         </a-button>
       </div>
@@ -256,14 +260,9 @@ onBeforeUnmount(() => {
   </section>
 </template>
 
-<style scoped>
-.block-title {
-  margin: 16px 0 8px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--ant-color-text);
-}
+<style scoped src="./avdSection.css"></style>
 
+<style scoped>
 .update-loading {
   display: flex;
   align-items: center;

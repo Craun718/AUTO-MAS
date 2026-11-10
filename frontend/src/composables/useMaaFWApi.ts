@@ -132,12 +132,13 @@ const normalizePreviewData = (data: MaaFWInterfacePreviewData): MaaFWInterfacePr
     })),
     groups: (data.groups ?? []).map(group => ({
       ...group,
-      defaultExpand: group.defaultExpand ?? false,
+      // PI v2 与后端模型的缺省值都是 true（默认展开）
+      defaultExpand: group.defaultExpand ?? true,
     })),
     settings: (data.settings ?? []).map(setting => ({
       ...setting,
       option: setting.option ?? [],
-      defaultExpand: setting.defaultExpand ?? false,
+      defaultExpand: setting.defaultExpand ?? true,
     })),
     tasks: (data.tasks ?? []).map(task => ({
       ...task,
@@ -189,12 +190,12 @@ export function useMaaFWApi() {
       )
 
       if (response.code !== 200 || !response.data) {
-        throw new Error(response.message || t('apiErrors.maafwPreviewFailed'))
+        throw new Error(response.message || t('core.apiErrors.maafwPreviewFailed'))
       }
 
       return normalizePreviewData(response.data as MaaFWInterfacePreviewData)
     } catch (err) {
-      const errorMsg = getApiErrorMessage(err, t('apiErrors.maafwPreviewFailed'))
+      const errorMsg = getApiErrorMessage(err, t('core.apiErrors.maafwPreviewFailed'))
       error.value = errorMsg
       logger.error(`读取项目 interface 失败: ${errorMsg}`)
       message.error(errorMsg)

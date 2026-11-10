@@ -1,4 +1,4 @@
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
 import QRCode from 'qrcode'
@@ -28,15 +28,16 @@ export type ClawChannel = keyof typeof CHANNELS
 
 export function useClawBinding(
   channel: ClawChannel,
-  onBoundChange: (enabled: boolean) => Promise<void>
+  onBoundChange: (enabled: boolean) => Promise<unknown>
 ) {
   const api = CHANNELS[channel]
   const { t } = useI18n()
-  const label = (key: string) => t(`setting.notify.${api.prefix}${key}`)
+  const label = (key: string) => t(`core.setting.notify.${api.prefix}${key}`)
   const status = ref<OpenClawQQStatusOut | null>(null)
   const statusLoading = ref(false)
   const statusError = ref('')
   const unbinding = ref(false)
+  const manualSaving = ref(false)
   const open = ref(false)
   const loading = ref(false)
   const checking = ref(false)
@@ -44,6 +45,15 @@ export function useClawBinding(
   const state = ref('idle')
   const hint = ref('')
   const groups = ref<OpenClawQQGroupsOut | null>(null)
+  const groupWhitelistDraft = ref('')
+  watch(groups, (current, previous) => {
+    if (!current) return
+    if (
+      current.bindingId !== previous?.bindingId ||
+      groupWhitelistDraft.value === (previous?.groupCommandWhitelist || []).join('\n')
+    )
+      groupWhitelistDraft.value = (current.groupCommandWhitelist || []).join('\n')
+  })
   const groupsLoading = ref(false)
   const targetSaving = ref(false)
   const groupsError = ref('')
@@ -77,8 +87,14 @@ export function useClawBinding(
     return label('TargetError')
   }
 
-  const loadGroups = async () => {
-    if (groupsLoading.value || targetSaving.value || unbinding.value) return
+  const loadGroupsInner = async (afterManualSave = false) => {
+    if (
+      groupsLoading.value ||
+      targetSaving.value ||
+      unbinding.value ||
+      (manualSaving.value && !afterManualSave)
+    )
+      return
     const id = ++groupsRunId
     groupsLoading.value = true
     groupsError.value = ''
@@ -89,17 +105,17 @@ export function useClawBinding(
       groups.value = result
     } catch {
       if (disposed || id !== groupsRunId) return
-      groups.value = null
       groupsError.value = label('GroupsError')
     } finally {
       if (id === groupsRunId) groupsLoading.value = false
     }
   }
+  const loadGroups = () => loadGroupsInner()
 
-  const selectTarget = async (value: string) => {
-    if (!groups.value?.bindingId || targetSaving.value) return
+  const selectTarget = async (value: string, groupCommandWhitelist?: string[]) => {
+    if (!groups.value?.bindingId || targetSaving.value) return false
     const targetType = Object.values(OpenClawQQTargetIn.targetType).find(type => type === value)
-    if (!targetType) return
+    if (!targetType) return false
     const id = ++groupsRunId
     targetSaving.value = true
     groupsLoading.value = false
@@ -108,22 +124,27 @@ export function useClawBinding(
       const result = await QqService.setTargetApiSettingOpenclawQqTargetPost({
         bindingId: groups.value.bindingId,
         targetType,
+        groupCommandWhitelist,
       })
-      if (disposed || id !== groupsRunId) return
+      if (disposed || id !== groupsRunId) return false
       if (result.code !== 200) {
         groupsError.value = groupError(result.errorCode)
-        return
+        return false
       }
       groups.value = result
-      message.success(label('TargetSaved'))
+      if (groupCommandWhitelist === undefined) message.success(label('TargetSaved'))
+      else groupWhitelistDraft.value = (result.groupCommandWhitelist || []).join('\n')
+      return true
     } catch {
       if (!disposed && id === groupsRunId) groupsError.value = label('TargetError')
+      return false
     } finally {
       targetSaving.value = false
     }
   }
 
-  const loadStatus = async () => {
+  const loadStatusInner = async (afterManualSave = false) => {
+    if (statusLoading.value || (manualSaving.value && !afterManualSave)) return
     clearTimeout(statusTimer)
     statusLoading.value = true
     statusError.value = ''
@@ -155,6 +176,7 @@ export function useClawBinding(
       }
     }
   }
+  const loadStatus = () => loadStatusInner()
 
   const closeAttempt = (outcome: 'cancelled' | 'replaced' | 'unmounted') => {
     finishBinding(outcome)
@@ -206,7 +228,7 @@ export function useClawBinding(
   }
 
   const start = async () => {
-    if (targetSaving.value) return
+    if (targetSaving.value || manualSaving.value) return
     groupsRunId++
     groupsLoading.value = false
     isBound ||= status.value?.connected === true
@@ -241,7 +263,7 @@ export function useClawBinding(
   }
 
   const unbind = async () => {
-    if (targetSaving.value) return
+    if (targetSaving.value || manualSaving.value) return
     const activeBinding = bindingAttempt
     const operation = beginAnalyticsOperation('notification_binding_finished')
     groupsRunId++
@@ -265,6 +287,38 @@ export function useClawBinding(
     }
   }
 
+  const saveCredentials = async (
+    body: Parameters<typeof QqService.setCredentialsApiSettingOpenclawQqCredentialsSetPost>[0]
+  ) => {
+    if (
+      manualSaving.value ||
+      targetSaving.value ||
+      unbinding.value ||
+      open.value ||
+      statusLoading.value
+    )
+      return false
+    manualSaving.value = true
+    groupsRunId++
+    groupsLoading.value = false
+    clearTimeout(statusTimer)
+    const operation = beginAnalyticsOperation('notification_binding_finished')
+    try {
+      checkResponse(await QqService.setCredentialsApiSettingOpenclawQqCredentialsSetPost(body))
+      operation.finish({ channel_kind: 'openclaw_qq', action: 'manual_bind', outcome: 'saved' })
+      isBound = true
+      qqBindingObserved = true
+      await loadStatusInner(true)
+      await loadGroupsInner(true)
+      return true
+    } catch (error) {
+      operation.finish({ channel_kind: 'openclaw_qq', action: 'manual_bind', outcome: 'failure' })
+      throw error
+    } finally {
+      manualSaving.value = false
+    }
+  }
+
   onMounted(loadStatus)
   onBeforeUnmount(() => {
     disposed = true
@@ -279,6 +333,8 @@ export function useClawBinding(
     statusLoading,
     statusError,
     unbinding,
+    manualSaving,
+    saveCredentials,
     open,
     loading,
     checking,
@@ -286,11 +342,14 @@ export function useClawBinding(
     state,
     hint,
     groups,
+    groupWhitelistDraft,
     groupsLoading,
     groupsError,
     targetSaving,
     loadGroups,
     selectTarget,
+    saveGroupWhitelist: (values: string[]) =>
+      selectTarget(groups.value?.targetType || 'c2c', values),
     loadStatus,
     close,
     start,

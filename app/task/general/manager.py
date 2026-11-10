@@ -19,25 +19,19 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
+import app.core.notify.report as _node_report
 from app.config import config_manager
-from app.core import Config, EmulatorManager
-from app.core.ws import Publisher, protocol
+from app.core import Config, EmulatorManager, Notify, Publisher
+from app.core.ws import protocol
 from app.models.config import GeneralConfig
 from app.models.emulator import DeviceProvider
-from app.models.notification_report import TaskResultReport
+from app.models.notification.report import TaskResultReport, UserReportText
 from app.models.schema import WSTaskNoticeData
 from app.models.task import ScriptItem, UserItem
 from app.task.manager_base import ScriptManagerBase
 from app.task.proxy_helpers import CONFIG_BASE_NATIVE, read_config_base
-from app.tools.push_log import build_user_result_text
-from app.utils import ProcessManager, get_logger
-from app.utils.constants import TASK_MODE_ZH
-from app.utils.io import (
-    clear_native_config_snapshot,
-    commit_native_config_snapshot,
-    recover_native_config,
-    swap_in_dir,
-)
+from app.utils import LOG_TYPE_ERROR, TASK_MODE_ZH, ProcessManager, get_logger, log_box
+from app.utils import io as _utils_io
 
 from .AutoProxy import AutoProxyTask
 from .ScriptConfig import ScriptConfigTask
@@ -73,16 +67,19 @@ class GeneralManager(ScriptManagerBase):
 
     async def check(self) -> str:
         """校验通用脚本配置是否可用"""
-        if self.task_info.mode not in METHOD_BOOK:
+        # TODO(插件迁移，#1845)：dev 新增的通用计划日期编辑会话暂不接入；
+        # params 传递、计划归属/日期校验、计划锁及模板换入后的保存结果待统一讨论。
+        # 同步时不能直接带入依赖 task_info.plan_id/plan_day 的旧执行分支。
+        if self.execution_mode not in METHOD_BOOK:
             return "不支持的任务模式, 请检查任务配置！"
         if not isinstance(
             Config.ScriptConfig[uuid.UUID(self.script_info.script_id)], GeneralConfig
         ):
-            return "脚本配置类型错误, 不是通用脚本类型"
+            return "托管配置类型错误, 不是通用托管类型"
         if not Config.ScriptConfig[
             uuid.UUID(self.script_info.script_id)
         ].Script.ScriptPath:
-            return "未填写脚本路径, 请检查脚本配置中的脚本路径设置！"
+            return "未填写脚本路径, 请检查托管配置中的脚本路径设置！"
         if (
             Config.ScriptConfig[
                 uuid.UUID(self.script_info.script_id)
@@ -109,13 +106,13 @@ class GeneralManager(ScriptManagerBase):
         if not Config.ScriptConfig[
             uuid.UUID(self.script_info.script_id)
         ].Script.ConfigPath:
-            return "未填写配置路径, 请检查脚本配置中的配置路径设置！"
+            return "未填写配置路径, 请检查托管配置中的配置路径设置！"
         # 日志路径未填时每轮尝试都会白等 60 秒日志文件再失败, 属于确定性配置错误,
         # 在任务开始前拦下; 目录不存在不在这里拦, 有的脚本首次运行才创建日志目录
         if not Config.ScriptConfig[
             uuid.UUID(self.script_info.script_id)
         ].Script.LogPath:
-            return "未填写日志路径, 请检查脚本配置中的日志路径设置！"
+            return "未填写日志路径, 请检查托管配置中的日志路径设置！"
         if Config.ScriptConfig[uuid.UUID(self.script_info.script_id)].Game.Enabled:
             game_path = Config.ScriptConfig[
                 uuid.UUID(self.script_info.script_id)
@@ -132,11 +129,11 @@ class GeneralManager(ScriptManagerBase):
                 ].Game.EmulatorIndex
                 in ["", "-"]
             ):
-                return "未完成模拟器配置, 请检查脚本配置中的模拟器设置！"
+                return "未完成模拟器配置, 请检查托管配置中的模拟器设置！"
             elif Config.ScriptConfig[
                 uuid.UUID(self.script_info.script_id)
             ].Game.Type == "Client" and (game_path is None or not game_path.exists()):
-                return "未完成游戏配置, 请检查脚本配置中的游戏设置！"
+                return "未完成游戏配置, 请检查托管配置中的游戏设置！"
             elif Config.ScriptConfig[
                 uuid.UUID(self.script_info.script_id)
             ].Game.Type == "URL" and (
@@ -145,7 +142,7 @@ class GeneralManager(ScriptManagerBase):
                     uuid.UUID(self.script_info.script_id)
                 ].Game.ProcessName
             ):
-                return "未完成URL配置, 请检查脚本配置中的URL和进程名称设置！"
+                return "未完成URL配置, 请检查托管配置中的URL和进程名称设置！"
 
         return "Pass"
 
@@ -169,7 +166,7 @@ class GeneralManager(ScriptManagerBase):
     def _recover_previous_run(self) -> None:
         """处置上次崩溃残留的原始配置快照。"""
 
-        result = recover_native_config(
+        result = _utils_io.recover_native_config(
             self.temp_path,
             self.script_config_path,
             expected_script_id=self.script_info.script_id,
@@ -186,12 +183,12 @@ class GeneralManager(ScriptManagerBase):
             )
 
     def _snapshot_external_config(self) -> None:
-        """保存脚本原生来源配置，作为用户切换和任务结束时的恢复基线。"""
+        """保存脚本原生来源配置，作为账号切换和任务结束时的恢复基线。"""
         self.external_config_exists = self.script_config_path.exists()
 
         if self.external_config_exists:
             if self.script_config.Script.ConfigPathMode == "Folder":
-                commit_native_config_snapshot(
+                _utils_io.commit_native_config_snapshot(
                     self.temp_path,
                     self.script_config_path,
                     script_id=self.script_info.script_id,
@@ -203,21 +200,21 @@ class GeneralManager(ScriptManagerBase):
         self.external_config_snapshot_ready = True
 
     def _restore_external_config(self) -> None:
-        """恢复脚本原生来源配置，隔离 MAS 用户配置的运行结果。"""
+        """恢复脚本原生来源配置，隔离 MAS 账号配置的运行结果。"""
         if not self.external_config_snapshot_ready:
             return
 
         if not self.external_config_exists:
             # 任务前原生配置不存在: 现场内容只可能是本任务注入的 MAS 配置
-            # (查看会话恢复的备份 / 非原生来源用户的下发), 删除即恢复「不存在」
-            # 原状——混合用户时原生来源用户也因此拿到干净的原始现场
+            # (查看会话恢复的备份 / 非原生来源账号的下发), 删除即恢复「不存在」
+            # 原状——混合账号时原生来源账号也因此拿到干净的原始现场
             self._remove_script_config()
             logger.info("脚本任务前原生配置不存在, 已清理任务注入的配置")
             return
 
         if self.script_config.Script.ConfigPathMode == "Folder":
             # 原子换入: 原生目录要么原样要么完整就位, 不出现半删中间态
-            swap_in_dir(self.temp_path, self.script_config_path)
+            _utils_io.swap_in_dir(self.temp_path, self.script_config_path)
         elif self.script_config.Script.ConfigPathMode == "File":
             # 配置路径被脚本进程占用时只能清掉一部分, 此时仍要把快照覆盖回去,
             # 否则用户目录会停在半删状态
@@ -231,7 +228,7 @@ class GeneralManager(ScriptManagerBase):
     def _cleanup_external_config_snapshot(self) -> None:
         if not self.external_config_snapshot_ready:
             return
-        clear_native_config_snapshot(self.temp_path)
+        _utils_io.clear_native_config_snapshot(self.temp_path)
         self.external_config_snapshot_ready = False
 
     def _user_uses_mas_config(self) -> bool:
@@ -245,13 +242,15 @@ class GeneralManager(ScriptManagerBase):
     async def prepare(self):
         """运行前准备"""
 
-        # 锁定脚本配置并加载用户配置
+        # 锁定脚本配置并加载账号配置
         self.config_locks[
             Config.ScriptConfig[uuid.UUID(self.script_info.script_id)].uid
-        ] = await Config.ScriptConfig[uuid.UUID(self.script_info.script_id)].lock_x()
+        ] = await self.lock_script_config(
+            Config.ScriptConfig[uuid.UUID(self.script_info.script_id)]
+        )
         self.script_config = Config.ScriptConfig[uuid.UUID(self.script_info.script_id)]
         self.user_config = self.script_config.UserData
-        logger.success(f"{self.script_info.script_id}已锁定, 通用脚本配置提取完成")
+        logger.success(f"{self.script_info.script_id}已锁定, 通用托管配置提取完成")
 
         script_config_path = self.script_config.Script.ConfigPath
         if script_config_path is None:
@@ -276,26 +275,30 @@ class GeneralManager(ScriptManagerBase):
             ].Game.Type in ["Client", "URL"]:
                 self.game_process_manager = ProcessManager()
 
-        # 构建用户列表
-        if self.task_info.mode == "ScriptConfig":
-            self.script_info.user_list = [
-                UserItem(
-                    user_id=self.task_info.user_id or "Default", name="", status="等待"
-                )
-            ]
+        # 构建账号列表
+        if self.execution_mode == "ScriptConfig":
+            await self.script_info.set_users(
+                [
+                    UserItem(
+                        user_id=self.task_info.user_id or "Default",
+                        name="",
+                        status="等待",
+                    )
+                ]
+            )
         else:
-            self.script_info.user_list = self.build_proxy_user_list(
-                self.user_config.items()
+            await self.script_info.set_users(
+                self.build_proxy_user_list(self.user_config.items())
             )
         logger.info(
-            f"用户列表加载完成, 已筛选用户数: {len(self.script_info.user_list)}"
+            f"账号列表加载完成, 已筛选账号数: {len(self.script_info.user_list)}"
         )
 
         logger.info(f"记录脚本原生来源配置: {self.script_config_path}")
         self._recover_previous_run()
         self._snapshot_external_config()
 
-        # 任务级一次性归档脚本原生配置（脚本级池，指纹去重，失败不阻断
+        # 任务级一次性归档脚本原生配置（托管级池，指纹去重，失败不阻断
         # 任务）：此刻 ConfigPath 仍是任务动手前的完整现场，必须在任何
         # 换入/写入前归档
         from .tools.backup_archive import archive_native_backup
@@ -323,12 +326,13 @@ class GeneralManager(ScriptManagerBase):
         await self.prepare()
 
         if not isinstance(self.script_config, GeneralConfig):
-            raise RuntimeError("脚本配置类型错误, 不是通用脚本类型")
+            raise RuntimeError("托管配置类型错误, 不是通用托管类型")
 
-        for self.script_info.current_index in range(len(self.script_info.user_list)):
+        for _runtime_user_index in range(len(self.script_info.user_list)):
+            await self.script_info.set_current_index(_runtime_user_index)
             current_user = self.script_info.user_list[self.script_info.current_index]
             if (
-                self.task_info.mode == "AutoProxy"
+                self.execution_mode == "AutoProxy"
                 and not await self.check_user_before_run(
                     current_user, self.user_config[uuid.UUID(current_user.user_id)]
                 )
@@ -337,13 +341,13 @@ class GeneralManager(ScriptManagerBase):
             use_mas_config = self._user_uses_mas_config()
             user_id = self.script_info.user_list[self.script_info.current_index].user_id
             logger.info(
-                f"用户 {user_id} 配置来源: "
+                f"账号 {user_id} 配置来源: "
                 f"{'MAS 独立配置' if use_mas_config else '脚本原生来源配置'}"
             )
             if not use_mas_config:
                 self._restore_external_config()
 
-            task = METHOD_BOOK[self.task_info.mode](
+            task = METHOD_BOOK[self.execution_mode](
                 self.script_info,
                 self.script_config,
                 self.user_config,
@@ -359,7 +363,7 @@ class GeneralManager(ScriptManagerBase):
             try:
                 await self.run_user_task(current_user, task)
             finally:
-                # 查看会话（viewOnly）不重拍快照：用户级查看会把该用户
+                # 查看会话（viewOnly）不重拍快照：账号级查看会把该账号
                 # ConfigFile 下发进原生配置（GUI 所见即备份），重拍会把被
                 # 污染的原生存成新快照、覆盖 prepare 时的真实原状，收尾
                 # 还原时原生就被固定成备份内容
@@ -370,7 +374,7 @@ class GeneralManager(ScriptManagerBase):
         """运行结束后的收尾工作"""
         try:
             if self.check_result != "Pass":
-                self.script_info.status = "异常"
+                await self.script_info.set_state(status="异常")
                 return self.check_result
 
             logger.info("通用脚本任务已结束, 开始执行后续操作")
@@ -378,24 +382,24 @@ class GeneralManager(ScriptManagerBase):
             self._restore_external_config()
             self._cleanup_external_config_snapshot()
 
-            if self.task_info.mode == "AutoProxy":
+            if self.execution_mode == "AutoProxy":
                 await config_manager.flush()
 
                 summary = self.collect_user_results()
 
-                title = f"{datetime.now().strftime('%m-%d')} | {self.script_info.name or '空白'}的{TASK_MODE_ZH[self.task_info.mode]}任务报告"
-                # 按用户交错组装「用户结果行 + 该用户进程信息」：
-                # 多账号任务时各用户信息归属清晰，不再全部平铺。
-                # 「失败」类型条目仅在本次任务存在未完成用户时纳入报告，
+                title = f"{datetime.now().strftime('%m-%d')} | {self.script_info.name or '空白'}的{TASK_MODE_ZH[self.execution_mode]}任务报告"
+                # 按账号交错组装「账号结果行 + 该账号进程信息」：
+                # 多账号任务时各账号信息归属清晰，不再全部平铺。
+                # 「失败」类型条目仅在本次任务存在未完成账号时纳入报告，
                 # 与 SendTaskResultTime 的「仅失败时」推送策略自然配合
                 has_uncompleted = summary.uncompleted_count > 0
-                user_result_text = build_user_result_text(
-                    self.script_info.user_list, has_uncompleted
+                user_result_text = self._render_user_results(
+                    has_uncompleted=has_uncompleted
                 )
                 result = self.build_proxy_report(result_text=user_result_text)
 
                 try:
-                    await self.task_info.notifications.push_proxy_result(
+                    await Notify.push_proxy_result(
                         title=title,
                         report=TaskResultReport.from_message(result),
                         task_info=self.task_info,
@@ -410,7 +414,7 @@ class GeneralManager(ScriptManagerBase):
                         ),
                     )
 
-            self.script_info.status = "完成"
+            await self.script_info.set_state(status="完成")
         finally:
             script_config = getattr(self, "script_config", None)
             if script_config is not None:
@@ -420,7 +424,7 @@ class GeneralManager(ScriptManagerBase):
 
     async def on_crash(self, e: Exception):
 
-        self.script_info.status = "异常"
+        await self.script_info.set_state(status="异常")
         logger.opt(exception=True).warning(f"通用脚本任务出现异常: {e}")
         try:
             self._restore_external_config()
@@ -434,3 +438,32 @@ class GeneralManager(ScriptManagerBase):
             type=protocol.TASK_NOTICE,
             data=WSTaskNoticeData(level="error", message=f"通用脚本任务出现异常: {e}"),
         )
+
+    def _render_user_results(self, *, has_uncompleted: bool) -> str:
+        """本专项选择报告条目和展示模式，公共服务只负责排版。"""
+        _report_rows = []
+        for _report_user in self.script_info.user_list:
+            _entries = [
+                item
+                if isinstance(item, log_box.LogEntry)
+                else log_box.LogEntry.from_legacy(item)
+                for item in self.user_state(_report_user).push_log
+                if (item.log_type if isinstance(item, log_box.LogEntry) else item[0])
+                != LOG_TYPE_ERROR
+                or has_uncompleted
+            ]
+            _mode = self.user_state(_report_user).push_log_mode
+            if _mode == "关闭":
+                _details = []
+            elif _mode == "汇总":
+                _details = _node_report.render_aggregate_push_log(_entries)
+            else:
+                _details = _node_report.render_scatter_push_log(_entries)
+            _report_rows.append(
+                UserReportText(
+                    name=_report_user.name,
+                    result=_report_user.result,
+                    detail_lines=tuple(_details),
+                )
+            )
+        return _node_report.render_user_result_text(_report_rows)

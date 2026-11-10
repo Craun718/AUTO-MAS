@@ -68,12 +68,26 @@ const progressPercent = computed(() => {
 const sourceLabel = computed(() => {
   if (!source.value) return ''
   const labels: Record<string, string> = {
-    GitHub: 'GitHub 源',
-    CNB: 'CNB 源',
-    MirrorChyan: 'Mirror 酱源',
-    AutoSite: '自建源',
+    GitHub: t('bootstrap.comp.sourceGithub'),
+    CNB: t('bootstrap.comp.sourceCnb'),
+    MirrorChyan: t('bootstrap.comp.sourceMirror'),
+    AutoSite: t('bootstrap.comp.sourceCustom'),
   }
   return labels[source.value] || source.value
+})
+
+const downloadHint = computed(() => {
+  if (status.value === 'completed') return t('bootstrap.comp.downloadReady')
+  if (status.value === 'switchingSource') return t('bootstrap.comp.downloadSwitching')
+  if (status.value === 'cancelling') return t('bootstrap.comp.downloadCancelling')
+  if (status.value === 'failed') return t('bootstrap.comp.downloadFailed')
+  if (status.value === 'downloading') {
+    const source = sourceLabel.value
+      ? t('bootstrap.comp.downloadSource', { source: sourceLabel.value })
+      : ''
+    return t('bootstrap.comp.downloading', { source, progress: progressPercent.value.toFixed(1) })
+  }
+  return ''
 })
 
 const estimatedTimeRemaining = computed(() => {
@@ -189,10 +203,12 @@ const receiveProgress = (data: UpdateDownloadProgress) => {
 
   if (lowSpeedDetector.update(data.source, data.speed)) {
     Modal.confirm({
-      title: `${sourceLabel.value || '当前来源'}下载速度较慢`,
-      content: t('misc.downloadHasBeenUnder'),
-      okText: t('misc.switchCnbSource'),
-      cancelText: t('misc.continueDownload'),
+      title: t('bootstrap.comp.downloadSlow', {
+        source: sourceLabel.value || t('bootstrap.comp.currentSource'),
+      }),
+      content: t('bootstrap.misc.downloadHasBeenUnder'),
+      okText: t('bootstrap.misc.switchCnbSource'),
+      cancelText: t('bootstrap.misc.continueDownload'),
       zIndex: 10001,
       centered: true,
       onOk: () => switchDownloadSource('low_speed'),
@@ -223,9 +239,16 @@ const receiveFailed = (reason: string, outcome: 'failed' | 'observation_unknown'
   invalidateSnapshot()
   logger.error(`下载失败: ${reason}`)
   stopRuntimeMonitoring()
+  // 后台下载（窗口已收起）中断时没有入口展示原因，立即重新打开下载窗口
+  const reopenModal =
+    !modalVisible.value &&
+    (status.value === 'downloading' ||
+      status.value === 'cancelling' ||
+      status.value === 'switchingSource')
   status.value = 'failed'
   failureReason.value = reason
   speed.value = 0
+  if (reopenModal) modalVisible.value = true
 }
 
 const applyDownloadSnapshot = (snapshot: UpdateDownloadSnapshot): void => {
@@ -302,8 +325,8 @@ export function disposeUpdateDownloadSubscriptions(): void {
   stopRuntimeMonitoring()
 }
 
-const start = async (version: string, data: ChangelogData) => {
-  logger.info(`开始下载: ${version}`)
+const start = async (version: string, data: ChangelogData, downloader?: 'builtin' | 'fluxdown') => {
+  logger.info(`开始下载: ${version}${downloader ? ` (指定下载器: ${downloader})` : ''}`)
   const operationGeneration = invalidateSnapshot()
   resetState()
   const attempt = beginDownloadAnalytics(version)
@@ -317,7 +340,10 @@ const start = async (version: string, data: ChangelogData) => {
   startRuntimeMonitoring()
 
   try {
-    const response = await Service.downloadUpdateApiUpdateDownloadPost(version || undefined)
+    const response = await Service.downloadUpdateApiUpdateDownloadPost(
+      version || undefined,
+      downloader
+    )
     if (downloadAnalytics === attempt) attempt.started(source.value)
     if (!isCurrentOperation(operationGeneration)) return
     if (response.code !== 200) {
@@ -333,6 +359,14 @@ const start = async (version: string, data: ChangelogData) => {
     receiveFailed(errorMessage, 'observation_unknown')
   }
 }
+// 取消失败时后端不一定还在下载（可能已广播失败/完成，或压根没有活动任务），
+// 不再臆测回「下载中」，而是以 HTTP 快照为准；快照也读不到时才退回下载中。
+const settleCancelFailure = async (): Promise<void> => {
+  invalidateSnapshot()
+  await refreshUpdateDownloadSnapshot()
+  if (status.value === 'cancelling') status.value = 'downloading'
+}
+
 const cancel = async () => {
   if (status.value !== 'downloading') return
 
@@ -342,20 +376,18 @@ const cancel = async () => {
     const response = await updateDownloadApi.cancel()
     if (!isCurrentOperation(operationGeneration)) return
     if (response.code === 200) {
-      message.success(t('misc.downloadCancelled'))
+      message.success(t('bootstrap.misc.downloadCancelled'))
       receiveCancelled()
     } else {
       message.error(response.message || '取消下载失败')
-      invalidateSnapshot()
-      status.value = 'downloading'
+      await settleCancelFailure()
     }
   } catch (error) {
     if (!isCurrentOperation(operationGeneration)) return
     const errorMessage = getActionErrorMessage(error, '取消下载失败')
     logger.error(`取消下载失败: ${errorMessage}`)
     message.error(errorMessage)
-    invalidateSnapshot()
-    status.value = 'downloading'
+    await settleCancelFailure()
   }
 }
 
@@ -411,6 +443,11 @@ const retry = async () => {
   await start(latestVersion.value, updateData.value)
 }
 
+/** 多次失败后在失败弹窗里给用户的显式选择：改用内置 httpx 重新下载 */
+const retryWithBuiltin = async () => {
+  await start(latestVersion.value, updateData.value, 'builtin')
+}
+
 const install = async () => {
   const operation = beginAnalyticsOperation('update_install_requested')
   try {
@@ -420,7 +457,7 @@ const install = async () => {
       request_outcome: response.code === 200 ? 'accepted' : 'rejected',
     })
     if (response.code === 200) {
-      message.success(t('misc.installerStarted'))
+      message.success(t('bootstrap.misc.installerStarted'))
       resetState()
       modalVisible.value = false
     } else {
@@ -430,7 +467,7 @@ const install = async () => {
     operation.finish({ choice: 'install_now', request_outcome: 'unknown' })
     const errorMessage = error instanceof Error ? error.message : String(error)
     logger.error(`安装失败: ${errorMessage}`)
-    message.error(t('misc.couldNotStartInstaller'))
+    message.error(t('bootstrap.misc.couldNotStartInstaller'))
   }
 }
 
@@ -454,6 +491,7 @@ export function useUpdateDownload() {
     modalVisible,
     source,
     sourceLabel,
+    downloadHint,
     downloadedSize,
     fileSize,
     speed,
@@ -470,6 +508,7 @@ export function useUpdateDownload() {
     open,
     switchToCnb,
     retry,
+    retryWithBuiltin,
     install,
     installLater,
     reset,

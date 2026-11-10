@@ -15,7 +15,11 @@
     >
       <template #item="{ element: script }">
         <div :key="script.id" class="script-wrapper">
-          <a-card :hoverable="false" class="script-card" :body-style="{ padding: '0' }">
+          <a-card
+            :hoverable="false"
+            class="script-card app-page-surface"
+            :body-style="{ padding: '0' }"
+          >
             <!-- 脚本头部信息 -->
             <ScriptCardHeader
               :script="script"
@@ -32,7 +36,7 @@
               class="users-load-error"
               type="error"
               show-icon
-              :message="t('apiErrors.userLoadRetry', { reason: script.usersLoadError })"
+              :message="t('core.apiErrors.userLoadRetry', { reason: script.usersLoadError })"
             >
               <template #action>
                 <a-button
@@ -40,7 +44,7 @@
                   :loading="props.retryingUsers?.has(script.id)"
                   @click="emit('retryUsers', script.id)"
                 >
-                  {{ t('apiErrors.retry') }}
+                  {{ t('core.apiErrors.retry') }}
                 </a-button>
               </template>
             </a-alert>
@@ -83,9 +87,7 @@
               v-else-if="!script.usersLoadError && !isUsersCollapsed(script.id)"
               class="empty-users"
             >
-              <div class="empty-content">
-                <img src="@/assets/NoData.png" :alt="t('comp.noData')" class="empty-image" />
-              </div>
+              <NoData :image-style="{ height: '120px' }" :description="false" />
             </div>
           </a-card>
         </div>
@@ -192,11 +194,11 @@ const handleDelete = (script: ScriptListItem) => {
 
 const handleDeleteConfirm = (script: ScriptListItem) => {
   Modal.confirm({
-    title: t('comp.deleteThisScript'),
-    content: t('comp.thisCannotBeUndone2'),
-    okText: t('comp.ok'),
+    title: t('core.comp.deleteThisScript'),
+    content: t('core.comp.thisCannotBeUndone2'),
+    okText: t('core.comp.ok'),
     okType: 'danger',
-    cancelText: t('comp.cancel'),
+    cancelText: t('core.comp.cancel'),
     onOk: () => handleDelete(script),
   })
 }
@@ -293,7 +295,7 @@ const handleCardAction = (action: ScriptCardAction, script: ScriptListItem) => {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--app-page-content-gap);
 }
 
 .script-wrapper {
@@ -360,14 +362,10 @@ const handleCardAction = (action: ScriptCardAction, script: ScriptListItem) => {
   background: var(--ant-color-primary-bg) !important;
 }
 .script-card {
-  border-radius: 16px;
-  border: 1px solid var(--ant-color-border-secondary);
-  background: var(--ant-color-bg-container);
   overflow: hidden;
   height: 100%;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
 }
 
 .script-card:hover {

@@ -1,23 +1,28 @@
 import { computed, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
+import { formatRuntimeProgress } from './runtimeProgress'
 import type { RuntimeBinaryUpdateCheck } from '@/types/electron'
 
 export function useRuntimeBinaryUpdate(onUpdated: () => void) {
   const { t } = useI18n()
   const updating = ref(false)
-  const updateMessage = ref('')
+  const messageText = ref<() => string>(() => '')
+  const updateMessage = computed(() => messageText.value())
   const updateProgress = ref<number>()
   const updateCheck = ref<RuntimeBinaryUpdateCheck>()
   const canUpdateRuntime = computed(() => updateCheck.value?.status === 'available')
   const updateHint = computed(() => {
     const check = updateCheck.value
     if (!check || check.status === 'skipped') return ''
-    const current = check.currentVersion || t('init.failure.runtimeVersionUnknown')
+    const current = check.currentVersion || t('bootstrap.init.failure.runtimeVersionUnknown')
     if (check.status === 'available') {
-      return t('init.failure.runtimeUpdateAvailable', { current, latest: check.target?.version })
+      return t('bootstrap.init.failure.runtimeUpdateAvailable', {
+        current,
+        latest: check.target?.version,
+      })
     }
-    return t('init.failure.runtimeVersion', { version: current })
+    return t('bootstrap.init.failure.runtimeVersion', { version: current })
   })
   let disposed = false
 
@@ -34,42 +39,65 @@ export function useRuntimeBinaryUpdate(onUpdated: () => void) {
   async function updateRuntime() {
     if (updating.value || !canUpdateRuntime.value) return
     updating.value = true
-    updateMessage.value = t('init.failure.runtimeUpdating')
+    messageText.value = () => t('bootstrap.init.failure.runtimeUpdating')
     updateProgress.value = undefined
     const api = window.electronAPI
     let restart = false
+    let previousProgressMessage = ''
     try {
       api.onRuntimeBinaryProgress(progress => {
-        updateMessage.value = progress.message
+        if (progress.message !== previousProgressMessage) {
+          api.getLogger('Runtime 更新').info(progress.message)
+          previousProgressMessage = progress.message
+        }
+        messageText.value = () => {
+          if (progress.phase === 'complete') return t('bootstrap.init.progress.finished')
+          if (progress.phase !== 'check' && progress.phase !== 'download') return progress.message
+          return (
+            formatRuntimeProgress(
+              {
+                ...progress,
+                runtimeStage: `runtime.${progress.phase}`,
+                runtimeStatus: 'running',
+              },
+              t
+            ) || progress.message
+          )
+        }
         updateProgress.value =
           progress.progress > 0 ? Math.min(100, Math.round(progress.progress)) : undefined
       })
       const result = await api.updateRuntimeBinary()
       switch (result.status) {
         case 'upgraded':
-          updateMessage.value = t('init.failure.runtimeUpdated', {
-            version: result.target?.version ?? '',
-          })
+          messageText.value = () =>
+            t('bootstrap.init.failure.runtimeUpdated', {
+              version: result.target?.version ?? '',
+            })
           restart = true
           updateCheck.value = { status: 'current', currentVersion: result.target?.version }
           break
         case 'current':
-          updateMessage.value = t('init.failure.runtimeCurrent', {
-            version: result.target?.version ?? '',
-          })
+          messageText.value = () =>
+            t('bootstrap.init.failure.runtimeCurrent', {
+              version: result.target?.version ?? '',
+            })
           updateCheck.value = { status: 'current', currentVersion: result.target?.version }
           break
         case 'skipped':
         case 'cancelled':
-          updateMessage.value = t('init.failure.runtimeUpdateSkipped')
+          messageText.value = () => t('bootstrap.init.failure.runtimeUpdateSkipped')
           break
         case 'failed':
-          throw new Error(result.error || t('init.msg.execFailed'))
+          throw new Error(result.error || '')
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
       api.getLogger('Runtime 更新').error(`更新 Runtime 失败: ${reason}`)
-      updateMessage.value = t('init.failure.runtimeUpdateFailed', { error: reason })
+      messageText.value = () =>
+        t('bootstrap.init.failure.runtimeUpdateFailed', {
+          error: reason || t('bootstrap.init.msg.execFailed'),
+        })
       message.error(updateMessage.value)
     } finally {
       api.removeRuntimeBinaryProgressListener()

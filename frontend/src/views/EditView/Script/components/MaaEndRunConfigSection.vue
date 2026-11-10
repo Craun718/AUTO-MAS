@@ -1,7 +1,7 @@
 <template>
   <section class="form-section run-config-section">
     <div class="section-header">
-      <h3>{{ t('edit.runConfiguration') }}</h3>
+      <h3>{{ t('core.edit.runConfiguration') }}</h3>
     </div>
     <div class="run-config-grid">
       <ScriptHardTimeoutField
@@ -11,12 +11,7 @@
       />
       <a-form-item v-for="field in timeoutFields" :key="field.key">
         <template #label>
-          <span class="form-label">
-            {{ t(field.label) }}
-            <a-tooltip :title="t(field.hint)">
-              <QuestionCircleOutlined class="help-icon" />
-            </a-tooltip>
-          </span>
+          <FieldLabelWithHint :text="t(field.label)" :hint="t(field.hint)" variant="form" />
         </template>
         <a-input-number
           v-model:value="run[field.key]"
@@ -27,14 +22,13 @@
           @blur="emit('save', field.key, run[field.key])"
         />
       </a-form-item>
-      <a-form-item :help="t('edit.accountSwitch16x9Only')">
+      <a-form-item :help="t('core.edit.accountSwitch16x9Only')">
         <template #label>
-          <span class="form-label">
-            {{ t('edit.accountSwitchingMethod') }}
-            <a-tooltip :title="t('edit.chooseWhetherMasSwitches')">
-              <QuestionCircleOutlined class="help-icon" />
-            </a-tooltip>
-          </span>
+          <FieldLabelWithHint
+            :text="t('core.edit.accountSwitchingMethod')"
+            :hint="t('core.edit.chooseWhetherMasSwitches')"
+            variant="form"
+          />
         </template>
         <a-select
           v-model:value="run.AccountSwitchMethod"
@@ -45,12 +39,11 @@
       </a-form-item>
       <a-form-item>
         <template #label>
-          <span class="form-label">
-            {{ t('edit.taskTransitionMethod') }}
-            <a-tooltip :title="t('edit.taskTransitionHint')">
-              <QuestionCircleOutlined class="help-icon" />
-            </a-tooltip>
-          </span>
+          <FieldLabelWithHint
+            :text="t('core.edit.taskTransitionMethod')"
+            :hint="t('core.edit.taskTransitionHint')"
+            variant="form"
+          />
         </template>
         <a-select
           v-model:value="run.TaskTransitionMethod"
@@ -61,12 +54,11 @@
       </a-form-item>
       <a-form-item>
         <template #label>
-          <span class="form-label">
-            {{ t('edit.runsPerDay') }}
-            <a-tooltip :title="t('edit.skipRunOnceThis')">
-              <QuestionCircleOutlined class="help-icon" />
-            </a-tooltip>
-          </span>
+          <FieldLabelWithHint
+            :text="t('core.edit.runsPerDay')"
+            :hint="t('core.edit.skipRunOnceThis')"
+            variant="form"
+          />
         </template>
         <a-input-number
           v-model:value="run.ProxyTimesLimit"
@@ -77,16 +69,21 @@
           @blur="emit('save', 'ProxyTimesLimit', run.ProxyTimesLimit)"
         />
       </a-form-item>
+      <MaaEndErrorLogBundleField
+        v-model:run="run"
+        @save="(key, value) => emit('save', key, value)"
+      />
     </div>
   </section>
 </template>
 
 <script setup lang="ts">
+import FieldLabelWithHint from '@/components/FieldLabelWithHint.vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { QuestionCircleOutlined } from '@ant-design/icons-vue'
 import type { MaaEndScriptConfig } from '@/types/script'
 import ScriptHardTimeoutField from './ScriptHardTimeoutField.vue'
+import MaaEndErrorLogBundleField from './MaaEndErrorLogBundleField.vue'
 
 type RunConfig = MaaEndScriptConfig['Run']
 const run = defineModel<RunConfig>('run', { required: true })
@@ -96,16 +93,16 @@ const emit = defineEmits<{
 }>()
 const { t } = useI18n()
 const timeoutFields = [
-  { key: 'RunTimeLimit', label: 'edit.runTimeoutMinutes', hint: 'edit.treatRunAsTimed' },
-  { key: 'RunTimesLimit', label: 'edit.retryLimit2', hint: 'edit.ifRunStillUnfinished' },
+  { key: 'RunTimeLimit', label: 'core.edit.runTimeoutMinutes', hint: 'core.edit.treatRunAsTimed' },
+  { key: 'RunTimesLimit', label: 'core.edit.retryLimit2', hint: 'core.edit.ifRunStillUnfinished' },
 ] as const
 const accountSwitchOptions = computed(() => [
-  { label: t('edit.accountSwitchMethodMas'), value: 'MAS' },
-  { label: t('edit.accountSwitchMethodMaaend'), value: 'MAAEND' },
+  { label: t('core.edit.accountSwitchMethodMas'), value: 'MAS' },
+  { label: t('core.edit.accountSwitchMethodMaaend'), value: 'MAAEND' },
 ])
 const transitionOptions = computed(() => [
-  { label: t('edit.restartMaaendOnly'), value: 'NoAction' },
-  { label: t('edit.restartEndfield'), value: 'ExitGame' },
+  { label: t('core.edit.restartMaaendOnly'), value: 'NoAction' },
+  { label: t('core.edit.restartEndfield'), value: 'ExitGame' },
 ])
 </script>
 
@@ -132,16 +129,6 @@ const transitionOptions = computed(() => [
 }
 .number-input {
   width: 100%;
-}
-.form-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 600;
-}
-.help-icon {
-  color: var(--ant-color-text-tertiary);
-  cursor: help;
 }
 @container (max-width: 900px) {
   .run-config-grid {

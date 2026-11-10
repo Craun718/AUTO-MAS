@@ -27,9 +27,8 @@ from typing import Any
 
 import json5
 
-from app.utils import get_logger
-from app.utils.constants import MAAEND_INVENTORY_TARGET_DEFAULTS
-from app.utils.io import atomic_write
+from app.utils import MAAEND_INVENTORY_TARGET_DEFAULTS, get_logger
+from app.utils import io as _utils_io
 
 logger = get_logger("MaaEnd 资源加载器")
 
@@ -180,7 +179,7 @@ class MaaEndResourceLoader:
                     for path, (signature, data) in self._file_cache.items()
                 },
             }
-            atomic_write(
+            _utils_io.atomic_write(
                 cache_path,
                 json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             )
@@ -198,7 +197,12 @@ class MaaEndResourceLoader:
         if cached is not None and cached[0] == signature:
             return cached[1]
 
-        data = json5.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        # 大部分上游资源是标准 JSON，优先走 C 解析器；注释、尾逗号仍由 JSON5 处理。
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            data = json5.loads(text)
         self._file_cache[path] = (signature, data)
         self._cache_dirty = True
         return data
@@ -351,26 +355,29 @@ class MaaEndResourceLoader:
         return result
 
     def _auto_collect_groups(self, locale: dict[str, str]) -> list[dict[str, Any]]:
-        """按上游稳定的地区—分类框架读取路线，不维护路线或地区清单。
+        """按上游地区分组透传旧版路线或新版采集物品选项。
 
-        MaaEnd 若改变 Routes 分类命名或地区开关结构，将无法识别分组，
-        快速配置会明确报错；旧版两组路线仍按原字段读取。
+        2.36 测试版将 RareRoutes/CommonRoutes 改为 RareItems/CommonItems，
+        选项值也由路线编号改为物品 ID，不在两者之间推断对应关系。
         """
         options = self._task_options.get("AutoCollect", {})
         groups = []
         for name, option in options.items():
             if not name.startswith("AutoCollect") or option.get("type") != "checkbox":
                 continue
-            if name == "AutoCollectRoutes" or name.endswith("RareRoutes"):
+            if name == "AutoCollectRoutes":
                 config_key = "AutoCollectRoutes"
-                region = (
-                    name.removesuffix("RareRoutes")
-                    if name.endswith("RareRoutes")
-                    else ""
-                )
-            elif name.endswith("CommonRoutes"):
+                region = ""
+            elif name.endswith(("RareRoutes", "RareItems")):
+                config_key = "AutoCollectRoutes"
+                suffix = "RareItems" if name.endswith("RareItems") else "RareRoutes"
+                region = name.removesuffix(suffix)
+            elif name.endswith(("CommonRoutes", "CommonItems")):
                 config_key = "AutoCollectCommonRoutes"
-                region = name.removesuffix("CommonRoutes")
+                suffix = (
+                    "CommonItems" if name.endswith("CommonItems") else "CommonRoutes"
+                )
+                region = name.removesuffix(suffix)
                 if region == "AutoCollect":
                     region = ""
             else:
@@ -416,8 +423,12 @@ class MaaEndResourceLoader:
         values = task.setdefault("optionValues", {})
         # 移除被新版替代的旧字段；真实字段与地区开关均来自同一份资源。
         names = {group["value"] for group in groups}
-        for name in ("AutoCollectRoutes", "AutoCollectCommonRoutes"):
-            if name not in names:
+        for name in list(values):
+            if (
+                name.startswith("AutoCollect")
+                and name.endswith(("Routes", "RareItems", "CommonItems"))
+                and name not in names
+            ):
                 values.pop(name, None)
         for group in groups:
             values[group["value"]] = {
@@ -491,8 +502,20 @@ class MaaEndResourceLoader:
             )
 
         return {
+            "crisisDrills": self._localize_options(
+                self._task_options.get("ProtocolSpace", {})
+                .get("CrisisDrills", {})
+                .get("cases", []),
+                locale,
+            ),
             "inventory": self._inventory_options(locale),
             "autoCollectGroups": self._auto_collect_groups(locale),
+            "servers": self._localize_options(
+                self._task_options.get("pretasks", {})
+                .get("LaunchGamePCRegion", {})
+                .get("cases", []),
+                locale,
+            ),
             "controllers": self._localize_options(controller_cases, locale),
             "controllerTypes": {
                 controller["name"]: controller["type"]
@@ -502,6 +525,13 @@ class MaaEndResourceLoader:
             "essenceMenus": essence_menus,
             "essenceTargetWeaponGroups": target_groups,
         }
+
+    def validate_crisis_drills(self, value: str) -> None:
+        """按当前安装版本校验危境预演任务，不维护高阶培养清单。"""
+        if value not in {item["value"] for item in self._options["crisisDrills"]}:
+            raise ValueError(
+                "当前 MaaEnd 不支持所选高阶培养任务，请更新 MaaEnd 或重新选择"
+            )
 
     def _inventory_options(self, locale: dict[str, str]) -> dict[str, Any] | None:
         """枚举上游库存输入声明，不维护材料与关卡的映射。"""

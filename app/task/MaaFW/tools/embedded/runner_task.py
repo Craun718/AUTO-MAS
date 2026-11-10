@@ -16,26 +16,34 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping
 
 import psutil
 
-from app.core import Config
-from app.core.history import history_store
-from app.core.ws import Publisher, protocol
+import app.core.notify.formats.maafw as _format_maafw
+from app.core import Config, Notify, Publisher
+from app.core.notify.task_content import (
+    NOTIFY_SCREENSHOT_LIMIT as NOTIFY_SCREENSHOT_LIMIT,
+)
+from app.core.notify.task_content import (
+    prepare_screenshot_images as prepare_screenshot_images,
+)
+from app.core.notify.task_content import screenshot_entries as screenshot_entries
+from app.core.ws import protocol
 from app.models.emulator import DeviceBase, DeviceInfo
-from app.models.notification_ports import LocalNotice
+from app.models.notification import LocalNotice
 from app.models.schema import (
     HistoryAttachmentInput,
+    HistorySnapshotStatistic,
     HistoryStatus,
     HistoryWrite,
     WSTaskNoticeData,
 )
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase
-from app.services.platform.power import power
+from app.services import execute_script_task
 from app.task.emulator_core import close_emulator, resolve_host_adb
-from app.task.general.tools import execute_script_task
 from app.task.MaaFW.tools.core.controller_win32.service import (
     MaaFWWin32ControllerService,
     controller_has_window_rules,
@@ -52,8 +60,12 @@ from app.task.MaaFW.tools.core.interface.preview import (
 from app.task.MaaFW.tools.core.interface.service import (
     MaaFWInterfaceService,
 )
-from app.task.MaaFW.tools.core.interface.task_config import find_missing_task_names
+from app.task.MaaFW.tools.core.interface.task_config import (
+    excluded_task_ids_for_weekday,
+    find_missing_task_names,
+)
 from app.task.MaaFW.tools.core.runner.environment import (
+    AGENT_PIP_CONSTRAINT_DIR_ENV,
     ARCHITECTURE_MISMATCH_MARKERS,
     MaaFWRunnerEnvironment,
     describe_project_runtime_architecture_mismatch,
@@ -66,6 +78,20 @@ from app.task.MaaFW.tools.core.runner.models import (
 )
 from app.task.MaaFW.tools.core.runner.pipeline_override import (
     SECRET_INPUTS_SNAPSHOT_KEY,
+)
+from app.task.MaaFW.tools.core.runner.run_events import (
+    CATEGORY_ENVIRONMENT,
+    CATEGORY_GAME_UPDATE_REQUIRED,
+    CATEGORY_HOST_ERROR,
+    CATEGORY_PRETASK_FAILED,
+    CATEGORY_RESOURCE_FAILURE,
+    CATEGORY_RUN_TIMEOUT,
+    CATEGORY_SIGNAL,
+    CATEGORY_USER_STOPPED,
+    RUN_RECORD_EVENT_TYPE,
+    STAGE_CLIENT,
+    STAGE_ENVIRONMENT,
+    STAGE_PRETASK,
 )
 from app.task.MaaFW.tools.core.runner.run_plan import (
     ALL_TASKS_SKIPPED_MESSAGE,
@@ -82,23 +108,37 @@ from app.task.MaaFW.tools.core.runtime_pool.host_environment import (
     strip_host_python_environment,
     subprocess_proxy_scope,
 )
-from app.task.MaaFW.tools.notify import build_statistics_payload
-from app.task.notify_core import (
-    NOTIFY_SCREENSHOT_LIMIT,
-    prepare_screenshot_images,
-    screenshot_entries,
+from app.task.MaaFW.tools.core.runtime_pool.installer import (
+    install_process_factory_scope,
 )
-from app.utils import ProcessInfo, ProcessManager, get_logger
-from app.utils.constants import UTC4
-from app.utils.game_apk import adb_runner_scope
-from app.utils.io import migrate_legacy_dir
-from app.utils.paths import SOURCE_ROOT
+from app.task.MaaFW.tools.core.worker_protocol import (
+    AUDIENCE_UI,
+    SIGNAL_SCREENSHOT_KINDS,
+    UI_LOG_MAX_CHARS,
+    WorkerEventServer,
+    encode_job,
+    event_audience,
+    event_channel_supported,
+    forwards_to_ui,
+    strip_ansi,
+)
+from app.utils import UTC4, ProcessInfo, ProcessManager, get_logger, power
+from app.utils import game_apk as _utils_game_apk
+from app.utils import io as _utils_io
+from app.utils.common.process.runner import create_subprocess, observe_process_exit
+from app.utils.common.process.scope import (
+    current_process_scope,
+    detached_process_context,
+)
 
 from .embedded_project import resolve_maafw_project_root
 from .flavor import (
+    MaaFWLoginRequired,
     no_default_fallback_inputs,
+    off_day_scope,
     resolve_flavor,
     resolve_game_update_hook,
+    resolve_login_hook,
     unselectable_entries,
 )
 from .game_package import resolve_game_package
@@ -116,7 +156,26 @@ from .project_logs import copy_project_log_delta, snapshot_project_logs
 from .project_path import (
     is_project_updating,
     release_project_path,
+    release_project_path_sync,
     try_reserve_project_path,
+)
+from .resource_failure import (
+    MAX_NATIVE_ERROR_LINES,
+    describe_resource_failure,
+    native_error_excerpt,
+    read_native_error_lines,
+)
+from .run_record import (
+    RUN_RECORD_HISTORY_KEY,
+    MaaFWRunRecorder,
+    format_incident_lines,
+)
+from .run_report import (
+    CATEGORY_REASONS,
+    MaaFWAttemptReport,
+    failure_summary,
+    format_timeline,
+    human_reason,
 )
 from .signal_notice import (
     MAINTENANCE_LAST_STATUS,
@@ -191,17 +250,19 @@ _WIN32_INPUT_METHODS = {
 }
 _SUBPROCESS_OUTPUT_ENCODINGS = ("utf-8", "gbk", "shift_jis", "utf-16")
 _RUN_OVERVIEW_LOG_VALUE_LIMIT = 1200
-_FRAMEWORK_UI_LOG_MAX_CHARS = 1200
-# worker 输出转发每处理这么多行就让出一次事件循环。取 50 是因为原生诊断
-# 的洪峰约每秒几十行，这个粒度下让出频率约每秒一次，开销可忽略。
+# 与日志去向判定（worker_protocol.forwards_to_ui）用同一个上限
+_FRAMEWORK_UI_LOG_MAX_CHARS = UI_LOG_MAX_CHARS
+# worker 输出转发每处理这么多行（事件通道上是这么多条）就让出一次事件循环。取 50 是因为
+# 原生诊断的洪峰约每秒几十行，这个粒度下让出频率约每秒一次，开销可忽略。
 _RELAY_YIELD_EVERY_LINES = 50
-# worker stdout / stderr 单行上限（字节）。更长的一行丢掉、记一句，读取继续。
+# worker stdout / stderr 单行上限（字节）。更长的一行丢掉、记一句，读取继续。协议事件走独立的
+# 事件通道、按帧传，不受它限制；stdout 上只剩原生诊断，以及事件通道建不起来时退回的旧格式事件。
 _WORKER_STREAM_LINE_LIMIT = 16 * 1024 * 1024
 # 启动/附着游戏后定位其窗口的等待秒数
 WINDOW_SEARCH_TIMEOUT_SECONDS = 5.0
 # Game.WaitTime 填 0 时等游戏窗口出现的上限（秒）
 _WINDOW_READY_FALLBACK_SECONDS = 60
-# 脚本页没有填窗口句柄的入口，提示不能让用户去找一个不存在的设置。
+# 托管页没有填窗口句柄的入口，提示不能让用户去找一个不存在的设置。
 _WIN32_NO_WINDOW_RULES_MESSAGE = (
     "该项目的这个 Win32 控制器没有声明窗口匹配规则（interface 里的 class_regex / "
     "window_regex），MAS 无法确定要控制哪个窗口，为避免控制错窗口不运行；请换用项目的"
@@ -222,6 +283,23 @@ _UNRETRYABLE_ENVIRONMENT_MARKERS = (
     # 拦下，这里兜住 worker 侧才发现的情况（异常与任务失败两条路都认）。
     *ARCHITECTURE_MISMATCH_MARKERS,
 )
+# 资源包加载失败（节点重名、JSON 写错、资源目录不在）：资源文件一次尝试到下一次不会自己变，
+# 重试只会原样再失败、还要白白重启游戏 / 模拟器。与上面的环境级失败分开说：不是运行环境的事。
+_RESOURCE_FAILURE_STOP_MESSAGE = (
+    "资源包加载失败，重试也不会有别的结果，已停止本轮（不再重启游戏/模拟器）"
+)
+# 资源包加载失败后换了载荷、立刻再跑的那一次：（开头那行，之后「上一次（…）」里的称呼）。
+# 不计入尝试次数，所以不编号。
+_RERUN_AFTER_CLEANUP = (
+    "已清理残留，立即重新运行（不计入尝试次数）",
+    "清理残留后的重新运行",
+)
+_RERUN_AFTER_SWITCH = (
+    "已换上同项目其他托管在用的版本，立即重新运行（不计入尝试次数）",
+    "换版本后的重新运行",
+)
+# 用户点停止后，等核对 / 清理线程收尾的上限：到点就不等了，预约交给它完成后再放。
+_RELEASE_CHECK_CANCEL_GRACE_SECONDS = 30.0
 # worker 到点自己停任务、截图、回传结果需要一点时间；宿主的硬超时在此之后才到，
 # 只兜 worker 没能停下来的情况（原生层卡死、agent 自定义动作不返回）。
 _RUN_DEADLINE_GRACE_SECONDS = 90.0
@@ -229,64 +307,38 @@ _RUN_DEADLINE_GRACE_SECONDS = 90.0
 # 这一步可能拖很久，而结果已经在手里了：给有限时间，到点强杀，别让宽限期把已经
 # 拿到的截图和进度一起作废。
 _WORKER_EXIT_AFTER_RESULT_SECONDS = 30.0
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
-_VERBOSE_FRAMEWORK_LOG_MARKERS = (
-    "Transceiver::send] send canceled",
-    "Transceiver::send_and_recv] failed to send req",
-    "AgentClient::connect] failed to send_and_recv",
-    "after convert, x_point:",
+# 运行前设置（interface pretask）进程退出后，管道里剩下的输出最多再读这么久。pretask 常常
+# 拉起启动器 / 游戏，它们可能继承了 pretask 的输出管道句柄，管道要等它们退出才到 EOF，
+# 所以等待以 pretask 进程退出为准、不等 EOF（见 ``_run_pretasks``）。
+_PRETASK_OUTPUT_DRAIN_SECONDS = 2.0
+# 等 pretask 进程退出时查一次退出码的间隔：asyncio 的 ``Process.wait()`` 要等管道全部
+# 关闭才返回，会被继承了管道的游戏卡住，只能看 ``returncode``。
+_PRETASK_EXIT_POLL_SECONDS = 0.2
+# 运行前设置输出的行尾：与 ``str.splitlines()`` 对这三种写法同口径，\r\n 算一次换行
+_PRETASK_LINE_END_RE = re.compile(rb"\r\n|\r|\n")
+# 超时或停止时，跟 pretask 进程一起结束的后代：只认这些脚本解释器，且一路往下只穿过
+# 脚本解释器。游戏、启动器以及它们再起的任何进程都不碰（游戏的生命周期交给客户端）。
+_PRETASK_SCRIPT_HOST_NAMES = frozenset(
+    {
+        "python.exe",
+        "pythonw.exe",
+        "py.exe",
+        "pyw.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+    }
 )
-_NATIVE_FRAMEWORK_LOG_MARKERS = (
-    "MaaNS::",
-    "PipelineParser.cpp",
-    "Context.cpp",
-    "Tasker.cpp",
-    "Node.cpp",
-    "Transceiver.cpp",
-    "AgentClient.cpp",
-)
-_FRAMEWORK_DEBUG_PAYLOAD_MARKERS = (
-    "override_pipeline",
-    "task_ptr->entry()",
-    '"expected":',
-    '"pipeline_override":',
-)
-
-# 这三条都是内部原样回显：Python 异常原文、框架通知里的入口名回声。runner
-# 另发一条整理过的「任务失败: <任务>: <最后停在哪>」，那条要实时进任务日志——
-# 否则失败任务在日志里就像凭空消失，要等收尾摘要才知道出了事。
-_RAW_FAILURE_UI_LOG_MARKERS = (
-    "MaaFW 任务执行失败:",
-    "[MaaFW Tasker] 失败:",
-    "任务执行失败: <entry=",
-)
-# 只进 *.worker.log、不进界面的 runner 行：
-# - 「[MaaFW 详情] 」前缀：完整任务配置（options / override_nodes）、超过每任务
-#   上限后的 focus 文案；
-# - 「[MaaFW Tasker] 开始/成功: <entry>」：英文入口名，和它前面的
-#   「正在运行任务: <标签>」/「任务完成: <标签>」重复。
-# 「任务失败:」「MaaFW 任务完成:」「正在运行任务:」不在这里，宿主与 runner 的
-# 入口跟踪按它们匹配。
-_WORKER_LOG_ONLY_MARKERS = (
-    "[MaaFW 详情] ",
-    "[MaaFW Tasker] 开始:",
-    "[MaaFW Tasker] 成功:",
-)
-_NATIVE_FRAMEWORK_STATUS_RE = re.compile(
-    r"(?:\*\*)?\[\d{4}-\d{2}-\d{2}[^\]]*\]\[(?:ERR|WARN|INFO|DEBUG)\]",
-    re.IGNORECASE,
-)
-_FRAMEWORK_COORDINATE_RE = re.compile(
-    r"(?:^|\]\s*)x:\s*-?\d+,\s*y:\s*-?\d+,\s*width:\s*\d+,\s*height:\s*\d+",
-    re.IGNORECASE,
-)
-
-
-def _avd_adb_path(manager_path: str | Path) -> Path:
-    """魔改 AVD 这条安装的 adb：SDK 的 ``platform-tools\\adb.exe``（指定了本地 SDK 时取它的）。"""
-    from app.utils.emulator2.avd.components import adb_exe, root_from_manager_exe
-
-    return adb_exe(root_from_manager_exe(manager_path))
+# 管道在 pretask 退出后仍被别的程序占着时，把剩下的输出读完的后台任务（只写后端日志）。
+# 不读的话那个程序写满管道缓冲就会卡在写输出上；任务要有强引用，不然会被回收。
+_PRETASK_BACKGROUND_DRAINS: set[asyncio.Task[None]] = set()
+# 判断运行前设置留下的半行有没有看得见的内容时要去掉的部分：完整或被截断的 CSI 控制序列
+# （含 \x1b[?25h 这类带私有参数的）与其余控制字符
+_PRETASK_TAIL_NOISE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|[\x00-\x1f\x7f]")
+# 哪些 worker 日志 / 原生诊断进界面的几组文案规则在 worker_protocol（forwards_to_ui）：
+# worker 发事件时按它定 audience，宿主只对旧格式事件与 stdout 上的原生诊断再用它判。
 
 
 @dataclass(frozen=True)
@@ -326,6 +378,11 @@ async def _abandon_environment_preparation(
             await asyncio.to_thread(release, prepared_after_cancel)
 
     cleanup_task = asyncio.create_task(release_after_prepare())
+    scope = current_process_scope.get()
+    if scope is not None:
+        scope.retain_worker(cleanup_task)
+        if scope.closed:
+            grace_seconds = 0
     try:
         await asyncio.wait_for(asyncio.shield(cleanup_task), timeout=grace_seconds)
     except asyncio.TimeoutError:
@@ -347,7 +404,7 @@ class _MaaFWRunTimeoutError(RuntimeError):
 
 
 class _MaaFWGameUpdateRequired(RuntimeError):
-    """特调的游戏更新钩子判定客户端要手动更新：本用户本次判失败，不重试。"""
+    """特调的游戏更新钩子判定客户端要手动更新：本账号本次判失败，不重试。"""
 
 
 class _FrameworkLogWriter:
@@ -471,17 +528,22 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         self.base_run_plan: MaaFWRunPlan | None = None
         self.run_plan: MaaFWRunPlan | None = None
         self.cur_user_log: LogRecord | None = None
-        # 运行前检查时本用户的日志还没建（特调钩子建计划时的提示就在这时候到），
+        # 运行前检查时本账号的日志还没建（特调钩子建计划时的提示就在这时候到），
         # 先攒在这里，prepare() 建好日志时并进去
         self._pending_user_log: list[str] = []
-        # 与 MAA 等专项同口径：user_start_time 是本用户这一轮的开始（统计通知用），
+        # 与 MAA 等专项同口径：user_start_time 是本账号这一轮的开始（统计通知用），
         # cur_user_log_started_at 是当前这次尝试的开始（日志记录与 history 文件名用）
         self.user_start_time: datetime | None = None
         self.cur_user_log_started_at: datetime | None = None
-        # 每次尝试的结构化结果，供用户级统计的「任务详情」用。MaaFW 不像
-        # M9A 那样只能正则解析日志文本——这里本来就有 completedTasks 与
-        # 失败摘要，直接记下来即可。
+        # 每次尝试的结构化结果：worker 回报的人话摘要、失败任务名（推送的时间线与结果行用，
+        # 见 run_report）、完成清单（运行记录不可用时的退路）与失败截图。
         self._attempt_reports: list[dict[str, Any]] = []
+        # on_crash 记下的异常原文：还没进第一次尝试就崩了时，推送靠它说原因
+        self._crash_message: str | None = None
+        # 当前这次尝试给用户看的称呼（「第 2 次尝试」「清理残留后的重新运行」），与日志开头
+        # 那行同口径：通知的任务详情和失败截图标签用它，不用 _record_attempt 的内部序号——
+        # 清理后的重跑不计入尝试次数，内部序号会比日志多 1。
+        self._attempt_title: str | None = None
         self._history_temp = tempfile.TemporaryDirectory(prefix="mas-maafw-run-")
         self._history_attachments: dict[int, list[HistoryAttachmentInput]] = {}
         self._history_statuses: dict[int, HistoryStatus] = {}
@@ -492,7 +554,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         self.check_result = "-"
         self.curdate = datetime.now(tz=UTC4).strftime("%Y-%m-%d")
         self.run_complete = False
-        # 本用户运行期间的「保持显示开启」请求，见 main_task。
+        # 本账号运行期间的「保持显示开启」请求，见 main_task。
         self._display_hold: Any = None
         self.opened_emulator = False
         self.opened_game = False
@@ -509,24 +571,31 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         self.project_lock_key: str | None = None
         self.runner_process: asyncio.subprocess.Process | None = None
         self.pretask_process: asyncio.subprocess.Process | None = None
+        # 正在进行的运行前设置清理（见 _terminate_pretask_process）
+        self.pretask_cleanup: asyncio.Task[None] | None = None
+        # 即使清理入口先清空 pretask_process，也要保留退出观察句柄；
+        # 停止确认超时或 native 强杀失败时不能提前放开项目预约。
+        self._stopping_pretask_process: asyncio.subprocess.Process | None = None
         self._cached_adb_address: str | None = None
         self._cached_device_info: DeviceInfo | None = None
         self._cached_adb_path: str | None = None
         self._cached_adb_profile: MaaFWAdbControlProfile | None = None
         # 随模拟器拉起的游戏包名（空串表示没拉起），交给特调的游戏更新钩子
         self._launched_package_name = ""
-        # 游戏更新钩子每个用户每次运行只调一次，重试重新开模拟器时不再查
+        # 游戏更新钩子每个账号每次运行只调一次，重试重新开模拟器时不再查
         self._game_update_checked = False
+        # 运行前登录在同一客户端会话内只完成一次；客户端重启后重新验证
+        self._login_checked = False
         self.maafw_runtime_pool_root: Path | None = None
         self.maafw_runtime_pool_id: str | None = None
-        # 本轮（整个脚本）的信号账：同一资源已确认维护时后续用户直接跳过，收尾时由
+        # 本轮（整个脚本）的信号账：同一资源已确认维护时后续账号直接跳过，收尾时由
         # 管理器按「信号 + 资源」各发一条通知。管理器传入共享的一份。
         self.signal_tracker = signal_tracker or MaaFWSignalTracker()
-        # 本用户这次运行命中的信号（worker 回报），决定收尾怎么结算。
+        # 本账号这次运行命中的信号（worker 回报），决定收尾怎么结算。
         self.run_signal: str | None = None
-        # 运行前检查发现同一资源本轮已确认在维护、本用户没启动就跳过。
+        # 运行前检查发现同一资源本轮已确认在维护、本账号没启动就跳过。
         self.maintenance_skipped = False
-        # 运行前检查时项目预约被占（手动更新、编辑页准备环境 / 导入），本用户没跑成。
+        # 运行前检查时项目预约被占（手动更新、编辑页准备环境 / 导入），本账号没跑成。
         self.project_busy_skipped = False
         # 队列里 interface 已没有的任务名（项目更新改了 name），建计划时填，进任务报告
         self.missing_task_names: list[str] = []
@@ -535,6 +604,18 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         self._completed_this_run: list[str] = []
         # 已完成过、但在队列里有多份同名的任务名：重试时不剔、全部重跑，开头写一行说明
         self._retry_rerun_duplicates: list[str] = []
+        # 本次尝试收到的原生 ERR 行（worker stdout / stderr，``[json=`` 起已丢）与本次运行的
+        # 原生日志副本里的 ERR 行：资源包加载失败时据此说出具体原因，后者优先（见 resource_failure）。
+        self._stdout_native_errors: list[str] = []
+        self._attempt_native_errors: list[str] = []
+        # 资源包加载失败后的发行包核对每个账号每次运行只做一次；清理过就额外再跑一次（不占重试
+        # 次数），``_extra_attempts`` 记多出来的几次。
+        self._release_check_done = False
+        self._extra_attempts = 0
+        self._release_check_task: asyncio.Task[Any] | None = None
+        # 结构化运行记录（每次尝试一份）：worker 推的阶段 / 任务起止 + 宿主自己的阶段，
+        # 进 history 的 data 与推送里单列的原地打转 / 单任务超时。
+        self._run_record = MaaFWRunRecorder()
 
     async def check(self) -> str:
         proxy_times = (
@@ -547,19 +628,19 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             self.script_config.Run.ProxyTimesLimit != 0
             and proxy_times >= self.script_config.Run.ProxyTimesLimit
         ):
-            self.cur_user_item.status = "跳过"
-            return "今日代理次数已达上限，跳过该用户"
+            await self.cur_user_item.set_state(status="跳过")
+            return "今日代理次数已达上限，跳过该账号"
 
         if not await self._try_enter_project_path():
             # 项目被占着没跑成：记「异常」而不是「跳过」。「跳过」不进异常用户，
             # 脚本会记「完成」、汇总是 0 完成 / 0 未完成，「仅失败时」也不推送。
             # 与 manager 层「正在切换版本，已跳过」同一口径。
-            self.cur_user_item.status = "异常"
+            await self.cur_user_item.set_state(status="异常")
             self.project_busy_skipped = True
             if is_project_updating(self.project_path):
-                return "项目正在更新，本次未运行该用户"
+                return "项目正在更新，本次未运行该账号"
             return (
-                "项目正被编辑页的准备运行环境、导入或另一次运行占用，本次未运行该用户"
+                "项目正被编辑页的准备运行环境、导入或另一次运行占用，本次未运行该账号"
             )
 
         keep_reservation = False
@@ -567,7 +648,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             loop = asyncio.get_running_loop()
 
             def send_plan_log(message: str) -> None:
-                # 运行计划在工作线程里构建，特调钩子的用户日志要回到事件循环线程
+                # 运行计划在工作线程里构建，特调钩子的账号日志要回到事件循环线程
                 # 再写 script_info.log（与 send_runner_log 同一做法），否则撞上
                 # 「no running event loop」，整份计划都算构建失败。
                 loop.call_soon_threadsafe(self._append_log, message)
@@ -597,19 +678,19 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     game_path_error,
                 ) = state
             except Exception as exc:
-                self.cur_user_item.status = "异常"
+                await self.cur_user_item.set_state(status="异常")
                 return f"无法构建 MaaFW 运行计划，请检查项目和任务配置: {exc}"
 
             if not self.run_plan.tasks:
-                self.cur_user_item.status = "跳过"
+                await self.cur_user_item.set_state(status="跳过")
                 return _period_all_done_message(self.run_plan)
 
             # 本轮前面的用户已经撞上同一资源的停服维护：不再拉起游戏 / 模拟器，
-            # 并进那条维护通知的用户列表。代理次数、上次状态都不动。
+            # 并进那条维护通知的账号列表。代理次数、上次状态都不动。
             maintenance = self.signal_tracker.maintenance(self.run_plan.resourceName)
             if maintenance is not None:
                 maintenance.add_user(str(self.cur_user_uid), self.cur_user_item.name)
-                self.cur_user_item.status = "跳过"
+                await self.cur_user_item.set_state(status="跳过")
                 self.maintenance_skipped = True
                 return MAINTENANCE_SKIP_MESSAGE
 
@@ -617,12 +698,12 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 emulator_id = self.script_config.Emulator.Id
                 emulator_index = self.script_config.Emulator.Index
                 if emulator_id == "-" or emulator_index in ("", "-"):
-                    self.cur_user_item.status = "异常"
+                    await self.cur_user_item.set_state(status="异常")
                     return (
-                        "当前 MaaFW controller 需要 ADB，请在脚本管理页选择模拟器和实例"
+                        "当前 MaaFW controller 需要 ADB，请在托管管理页选择模拟器和实例"
                     )
             elif game_path_error is not None:
-                self.cur_user_item.status = "异常"
+                await self.cur_user_item.set_state(status="异常")
                 return game_path_error
 
             # 项目自带的 MaaFramework 与本机架构不符时 worker 里必然加载失败；在这里先说清楚
@@ -631,7 +712,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 self._describe_runtime_architecture_mismatch
             )
             if architecture_error:
-                self.cur_user_item.status = "异常"
+                await self.cur_user_item.set_state(status="异常")
                 return architecture_error
 
             keep_reservation = True
@@ -651,18 +732,16 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         self.user_start_time = start_time
         self.cur_user_log_started_at = start_time
         self.cur_user_log = LogRecord()
-        self.cur_user_item.add_log_record(start_time, self.cur_user_log)
+        self.cur_user_log = await self.cur_user_item.add_log_record(
+            start_time, self.cur_user_log
+        )
+        await self.cur_user_log.append_content(
+            *self.project_update_logs, *self._pending_user_log
+        )
         content = self.cur_user_log.content
-        content.extend(self.project_update_logs)
-        content.extend(self._pending_user_log)
         self._pending_user_log.clear()
         if content:
-            self.script_info.log = "".join(content[-80:])
-        # 窗口在这里重建，行号也得跟着回到这份日志的开头；更新日志本身就超过 80 行时，
-        # 与 _append_log 用同一套算法把滑出去的行数补上。
-        self.script_info.log_first_line = (
-            sum(chunk.count("\n") for chunk in content[:-80]) + 1
-        )
+            await self.script_info.set_log("".join(content))
 
     async def main_task(self) -> None:
         self.curdate = datetime.now(tz=UTC4).strftime("%Y-%m-%d")
@@ -673,9 +752,9 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             (logger.warning if self.cur_user_item.status == "异常" else logger.info)(
                 f"MFW 用户运行前检查未通过（{self.cur_user_item.name}，{self.cur_user_item.status}）：{self.check_result}"
             )
-            # 项目被占用不逐个弹窗：所有用户撞的是同一件事，10 个用户就弹 10 次、响 10 次
-            # 提示音。与 embedded_manager._check 那条「整个脚本一句话跳过，别让每个用户在
-            # runner_task 里各报一遍」同一用意；「异常」状态、本用户日志与统计
+            # 项目被占用不逐个弹窗：所有账号撞的是同一件事，10 个账号就弹 10 次、响 10 次
+            # 提示音。与 embedded_manager._check 那条「整个脚本一句话跳过，别让每个账号在
+            # runner_task 里各报一遍」同一用意；「异常」状态、本账号日志与统计
             # 照常记（见下面与 final_task），汇总与「仅失败时」推送照常带上它。
             if self.cur_user_item.status == "异常" and not self.project_busy_skipped:
                 await Publisher.send(
@@ -684,32 +763,31 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     data=WSTaskNoticeData(
                         level="error",
                         message=(
-                            f"用户 {self.cur_user_item.name} 检查未通过: "
+                            f"账号 {self.cur_user_item.name} 检查未通过: "
                             f"{self.check_result}"
                         ),
                     ),
                 )
             if self.maintenance_skipped or self.project_busy_skipped:
-                # 同一资源已确认在维护、或项目被占用没跑成：记一份本用户的日志，让代理
+                # 同一资源已确认在维护、或项目被占用没跑成：记一份本账号的日志，让代理
                 # 结果汇总与统计信息写明原因（其他跳过原因照旧不记），未派发用户不建历史。
                 # 前面拿到的运行前更新日志也随这份内存日志保留。
-                # 窗口与行号由 _append_log 按本用户日志算好（前面可能还有更新日志与
+                # 窗口与行号由 _append_log 按本账号日志算好（前面可能还有更新日志与
                 # 检查阶段的特调提示），不再改写成只剩这一行
                 await self.prepare()
                 self._append_log(self.check_result)
                 if self.cur_user_log is not None:
-                    self.cur_user_log.status = self.check_result
+                    await self.cur_user_log.set_state(status=self.check_result)
             else:
-                # 没有本用户的日志：窗口只剩检查结果这一行，行号回到 1，
-                # 不接着上一个用户的行号往下数
-                self.script_info.log_first_line = 1
-                self.script_info.log = self.check_result
+                # 没有本账号的日志：窗口只剩检查结果这一行，行号回到 1，
+                # 不接着上一个账号的行号往下数
+                await self.script_info.set_log(self.check_result)
             return
 
         await self._mark_run_started()
         await self.prepare()
-        self.cur_user_item.status = "运行"
-        logger.info(f"开始代理 MaaFW 用户: {self.cur_user_uid}")
+        await self.cur_user_item.set_state(status="运行")
+        logger.info(f"开始代理 MaaFW 账号: {self.cur_user_uid}")
         if self.run_plan is not None:
             selected_preset = str(
                 self.cur_user_config.Task.SelectedPreset or ""
@@ -725,10 +803,10 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
 
         # Windows 到点熄屏后，鹰角启动器这类网页界面不出画面，项目的运行前设置在里面什么都
         # 认不出（2026-10-17/18 生产 MaaEnd「🚀启动游戏（PC）」两晚失败，亮屏 5 秒即过）。
-        # 整个用户运行期间保持显示开启，屏已熄就先叫醒；收尾时撤销，final_task 再兜一次。
+        # 整个账号运行期间保持显示开启，屏已熄就先叫醒；收尾时撤销，final_task 再兜一次。
         self._ensure_display_hold()
         self._user_teardown_pending = True
-        # 执行任务前脚本（每用户仅一次，重试不重复跑）。
+        # 执行任务前脚本（每账号仅一次，重试不重复跑）。
         # 用户后脚本和清理在受保护的 final_task 中配对执行。
         if self.cur_user_config.Info.IfScriptBeforeTask:
             await execute_script_task(
@@ -746,23 +824,43 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         # 上一次失败后 MAS 自己起的游戏 / 模拟器是否已关掉（关的时候报错也算：两个关闭
         # 函数不论成败都清掉 opened_*，下一轮会重新拉起），这时运行前设置要重跑
         client_reset = False
-        for index in range(self.script_config.Run.RunTimesLimit):
-            if self.run_complete:
+        # 资源包加载失败后换了载荷、立刻再跑的那一次不计入尝试次数：日志里不给它编号，之后的
+        # 序号扣掉它，分母一律是用户配的 RunTimesLimit（用户配 3 次就是「x/3」）。
+        # ``index + 1`` 仍是内部序号（_record_attempt、_reset_client_for_retry 用）。
+        rerun_note: tuple[str, str] | None = None
+        previous_label = ""
+        index = -1
+        while True:
+            # 不用 range：资源包加载失败后清理过载荷时额外再跑一次（_extra_attempts），上限会变。
+            index += 1
+            if index >= self._attempt_limit() or self.run_complete:
                 break
 
             # 每次尝试单独一份日志（界面与 history 都分开）：第一次沿用 prepare()
             # 建的那份，开头有更新检查与运行总览；之后每次另起。
             if index > 0:
-                self._start_attempt_log()
+                await self._start_attempt_log()
 
-            self._append_log(
-                f"用户 {self.cur_user_item.name} - 尝试次数: {index + 1}/{self.script_config.Run.RunTimesLimit}"
-            )
+            if rerun_note is not None:
+                header, current_label = rerun_note
+                self._append_log(f"账号 {self.cur_user_item.name} - {header}")
+                rerun_note = None
+                self._attempt_title = current_label
+            else:
+                ordinal = index + 1 - self._extra_attempts
+                self._append_log(
+                    f"账号 {self.cur_user_item.name} - 尝试次数: "
+                    f"{ordinal}/{self.script_config.Run.RunTimesLimit}"
+                )
+                current_label = f"第 {ordinal} 次"
+                self._attempt_title = f"{current_label}尝试"
             if index > 0 and previous_failure:
                 self._append_log(
-                    f"上一次（第 {index} 次）：{previous_failure}"
+                    f"上一次（{previous_label}）：{previous_failure}"
                     + ("，已重启游戏/模拟器" if previous_restarted else "")
                 )
+            previous_label = current_label
+            self._begin_run_record_attempt(index + 1)
 
             try:
                 if index > 0:
@@ -773,28 +871,36 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 if not pretasks_done or await self._pretasks_need_rerun(client_reset):
                     # 先清标记：重跑到一半失败时，下一轮不能因为窗口已被拉起就跳过
                     pretasks_done = False
-                    await self._run_pretasks()
+                    # 计划里没有运行前设置时不记这一段（getattr：记录是旁路，不多读计划）
+                    with self._run_record.stage(
+                        STAGE_PRETASK,
+                        enabled=bool(getattr(self.run_plan, "pretasks", None)),
+                    ):
+                        await self._run_pretasks()
                     pretasks_done = True
-                await self._ensure_desktop_game_started()
-                device_config = await self._build_device_config(
-                    self.run_plan,
-                    self.interface_model,
-                )
+                with self._run_record.stage(STAGE_CLIENT):
+                    await self._ensure_desktop_game_started()
+                    device_config = await self._build_device_config(
+                        self.run_plan,
+                        self.interface_model,
+                    )
                 result = await self._run_maafw(device_config)
             except _MaaFWGameUpdateRequired as exc:
-                # 游戏客户端要手动更新：重试多少次都一样，本用户本次直接判失败。
+                # 游戏客户端要手动更新：重试多少次都一样，本账号本次直接判失败。
                 # 说明已由 _ensure_game_updated 写进运行日志，这里不再重复。
                 message = str(exc)
-                self._record_attempt(index + 1, [], message)
+                self._record_attempt(
+                    index + 1, [], message, category=CATEGORY_GAME_UPDATE_REQUIRED
+                )
                 if self.cur_user_log is not None:
-                    self.cur_user_log.status = message
+                    await self.cur_user_log.set_state(status=message)
                 await Publisher.send(
                     id=self.task_info.task_id,
                     type=protocol.TASK_NOTICE,
                     data=WSTaskNoticeData(level="error", message=message),
                 )
                 with suppress(Exception):
-                    await self.task_info.local_notifier.send_notice(
+                    await Notify.send_notice(
                         LocalNotice(
                             title="游戏需要手动更新！",
                             message=message,
@@ -806,19 +912,38 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             except Exception as exc:
                 message = (
                     str(exc)
-                    if isinstance(exc, MaaFWPretaskError)
+                    if isinstance(exc, (MaaFWPretaskError, MaaFWLoginRequired))
                     else f"MaaFW 运行异常: {exc}"
                 )
                 self._append_log(message, warning=True)
-                self._record_attempt(index + 1, [], message)
                 unretryable = _is_unretryable_failure(message)
+                self._record_attempt(
+                    index + 1,
+                    [],
+                    message,
+                    # 宿主自己抛的多是 MAS 写的人话（「当前 controller 需要 ADB，请在托管管理页
+                    # 选择模拟器」「Path未配置」），推送照它说；带的排障片段由 run_report 滤掉。
+                    # 整次运行超时有固定说法，不用异常原文
+                    user_message=(
+                        None if isinstance(exc, _MaaFWRunTimeoutError) else str(exc)
+                    ),
+                    category=(
+                        CATEGORY_PRETASK_FAILED
+                        if isinstance(exc, MaaFWPretaskError)
+                        else CATEGORY_RUN_TIMEOUT
+                        if isinstance(exc, _MaaFWRunTimeoutError)
+                        else CATEGORY_ENVIRONMENT
+                        if unretryable
+                        else CATEGORY_HOST_ERROR
+                    ),
+                )
                 if unretryable:
                     self._append_log(
                         "运行环境不可用，重试也不会有别的结果，已停止本轮",
                         warning=True,
                     )
                 if self.cur_user_log is not None:
-                    self.cur_user_log.status = message
+                    await self.cur_user_log.set_state(status=message)
                 await Publisher.send(
                     id=self.task_info.task_id,
                     type=protocol.TASK_NOTICE,
@@ -842,7 +967,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             if result.success:
                 self.run_complete = True
                 if self.cur_user_log is not None:
-                    self.cur_user_log.status = "Success!"
+                    await self.cur_user_log.set_state(status="Success!")
                 completed_task_labels = _format_completed_task_labels(
                     self.run_plan,
                     result.completedTasks,
@@ -850,7 +975,18 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 self._append_log("MaaFW 任务完成: " + ", ".join(completed_task_labels))
                 self._record_attempt(index + 1, completed_task_labels, None)
             else:
-                if result.timedOut:
+                if result.resourceFailure is not None:
+                    # 资源包没能加载：原因只在原生 ERR 行里，换成一句人话（取不到才保留
+                    # 「详见 .maafw.log」）。
+                    message = await asyncio.to_thread(
+                        describe_resource_failure,
+                        result.resourceFailure.kind,
+                        result.resourceFailure.path,
+                        self._attempt_native_errors,
+                        project_root=self.project_path,
+                        secrets=self._secret_log_variants(),
+                    )
+                elif result.timedOut:
                     message = self._timed_out_user_summary(result)
                 else:
                     message = _failed_task_user_summary(result, self.run_plan)
@@ -872,12 +1008,14 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     if total > 1 and done > 0:
                         message += f"（共 {total} 个任务，完成 {done} 个）"
                 if self.cur_user_log is not None:
-                    self.cur_user_log.status = message
+                    await self.cur_user_log.set_state(status=message)
                 self._append_log(message, warning=True)
                 self._record_attempt(
                     index + 1,
                     _format_completed_task_labels(self.run_plan, result.completedTasks),
                     message,
+                    user_message=result.userMessage,
+                    failed_task=result.failedTask,
                     screenshots=[
                         (
                             _format_completed_task_labels(self.run_plan, [shot.task])[
@@ -887,7 +1025,21 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                         )
                         for shot in result.failureScreenshots
                     ],
+                    category=_result_failure_category(result),
                 )
+                if result.resourceFailure is not None:
+                    # 不重启游戏 / 模拟器：资源加载失败不改变游戏状态，换载荷也不碰它们。
+                    # 只有刚把载荷里的旧版本残留清掉、视图换过时立刻再跑一次（不占重试次数）。
+                    rerun_note = await self._recover_resource_failure(
+                        result.resourceFailure.kind
+                    )
+                    if rerun_note is not None:
+                        self._extra_attempts += 1
+                        previous_failure = message
+                        previous_restarted = False
+                        client_reset = False
+                        continue
+                    break
                 if _is_unretryable_failure(result.errorMessage or ""):
                     # worker 在任务里报的环境级失败（如原生库架构不符）：每轮都一样，
                     # 不再为它起停模拟器 / 游戏重试。
@@ -916,7 +1068,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         if self._user_finalized:
             return
         self._user_finalized = True
-        self.task_info.begin_user_history_capture(
+        self.history.begin_user_history_capture(
             self.script_info,
             self.cur_user_item,
             failed=self.check_result == "Pass"
@@ -936,7 +1088,12 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 if not self._history_saved:
                     await self._save_user_history()
             finally:
-                await asyncio.to_thread(self._history_temp.cleanup)
+                try:
+                    if self.stopped_manually:
+                        # 即使设备关闭或统计中断，也必须把预约交给安全释放检查。
+                        await self._release_project_path()
+                finally:
+                    await asyncio.to_thread(self._history_temp.cleanup)
 
     async def _finalize_user(self) -> None:
         if self._user_teardown_pending:
@@ -980,17 +1137,17 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             await self.cur_user_config.commit()
             self.cur_user_config.Data.LastProxyStatus = "成功"
             await self.cur_user_config.commit()
-            self.cur_user_item.status = "完成"
+            await self.cur_user_item.set_state(status="完成")
         elif self.run_signal == SERVER_MAINTENANCE:
             # 维护是跳过不是失败：代理次数、剩余天数不动，下次定时照常再跑
             self.cur_user_config.Data.LastProxyStatus = MAINTENANCE_LAST_STATUS
             await self.cur_user_config.commit()
-            self.cur_user_item.status = "跳过"
+            await self.cur_user_item.set_state(status="跳过")
         else:
             self.cur_user_config.Data.LastProxyStatus = "失败"
             await self.cur_user_config.commit()
             if self.cur_user_item.status == "运行":
-                self.cur_user_item.status = "异常"
+                await self.cur_user_item.set_state(status="异常")
 
         await self._save_user_history()
         if self.run_complete:
@@ -999,10 +1156,12 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         await self._release_project_path()
 
     async def on_crash(self, e: Exception) -> None:
-        self.cur_user_item.status = "异常"
+        await self.cur_user_item.set_state(status="异常")
         logger.exception(f"MaaFW 内置运行任务出现异常: {e}")
+        # 还没进第一次尝试就崩了（prepare、脚本前任务出错）时推送靠它说原因
+        self._crash_message = str(e)
         if self.cur_user_log is not None:
-            self.cur_user_log.status = f"MaaFW 内置运行任务出现异常: {e}"
+            await self.cur_user_log.set_state(status=f"MaaFW 内置运行任务出现异常: {e}")
             if self.cur_user_log_started_at is not None:
                 self._history_statuses[id(self.cur_user_log)] = "error"
         try:
@@ -1069,7 +1228,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         ):
             game_path = self._resolve_game_launch_path()
             if game_path is None or not game_path.is_file():
-                game_path_error = "当前 MaaFW controller 需要由 MAS 启动游戏，请在脚本管理页选择实际游戏 exe"
+                game_path_error = "当前 MaaFW controller 需要由 MAS 启动游戏，请在托管管理页选择实际游戏 exe"
         return interface_model, base_run_plan, run_plan, game_path_error
 
     def _build_run_plan(
@@ -1078,7 +1237,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         *,
         send_log: Callable[[str], None] | None = None,
     ) -> MaaFWRunPlan:
-        # 不看 Info.IfQuickConfig：MaaFW 没有可退回的原生配置，用户页上配的任务队列就是
+        # 不看 Info.IfQuickConfig：MaaFW 没有可退回的原生配置，账号页上配的任务队列就是
         # 唯一的任务来源。开关在界面上已经不提供，这里若还读它，被隐藏的旧值会让页面上
         # 能改、运行时却不生效。
         task_snapshot = _load_json_dict(self.cur_user_config.Task.TaskSnapshot)
@@ -1091,13 +1250,13 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         # 钩子装饰（首尾任务、切号绑定之类），再按装饰后的列表建计划。通用 MaaFW
         # 没有钩子，仍按快照直接建计划，行为不变。
         flavor = resolve_flavor(self.script_config)
-        # 脚本级键位（Game.Hotkeys）：坏 JSON / 不是对象当空，字段级的校验在建计划时做。
+        # 托管级键位（Game.Hotkeys）：坏 JSON / 不是对象当空，字段级的校验在建计划时做。
         script_hotkeys = _load_script_hotkeys(self.script_config.Game.Hotkeys)
         missing_skips: list[MaaFWSkippedTaskPlan] = []
         unselectable_names: list[str] = []
         try:
             # 密码字段（PI v2.10.0）在配置里是密文，只在这份内存副本里解开交给计划；
-            # 用户配置本身不动，运行后的整表写回也就写不出明文。
+            # 账号配置本身不动，运行后的整表写回也就写不出明文。
             task_snapshot = open_task_snapshot(task_snapshot, interface_model)
             # 项目更新改了任务 name 后，队列里的旧 id 在归一化时就被滤掉了，运行日志里
             # 一点痕迹都没有。先按原始快照把它们找出来，建完计划记成跳过。
@@ -1117,6 +1276,14 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     )
                 except Exception:  # noqa: BLE001 - 只是提示，算不出来不挡运行
                     logger.opt(exception=True).warning("MaaFW 失效选项值检查失败")
+            # 运行日按本机今天的星期判（与队列「执行日期」同口径），只在开跑建计划时判这一次：
+            # 结果固化在 base_run_plan 里，重试从它重建、不再重判，跨零点重试也不翻
+            # 今天不跑的实例与红灯一样在建计划之前排除，不校验它们的选项（坏配置不挡整轮）
+            iso_weekday = datetime.now().isoweekday()
+            off_day_ids = excluded_task_ids_for_weekday(task_snapshot, iso_weekday)
+            off_day_reason = (
+                f"今天{_WEEKDAY_NAMES[iso_weekday - 1]}{_OFF_DAY_REASON_SUFFIX}"
+            )
             if flavor is None:
                 plan = MaaFWRunnerService().build_plan(
                     self.project_path,
@@ -1126,6 +1293,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     selected_preset=effective_preset,
                     task_snapshot=task_snapshot or None,
                     script_hotkeys=script_hotkeys,
+                    excluded_task_reasons=dict.fromkeys(off_day_ids, off_day_reason),
                 )
                 return _with_skipped_tasks(
                     _with_warnings(plan, stale_warnings), missing_skips
@@ -1144,16 +1312,38 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 send_log=send_log if send_log is not None else logger.info,
                 dropped_names=unselectable_names,
             )
-            task_ids, task_options = flavor.decorate_selection(
-                interface_model,
-                task_ids,
-                task_options,
-                script_config=self.script_config,
-                user_config=self.cur_user_config,
-                resource_name=resource_name,
-                # 本方法在工作线程里跑：没给线程安全的回调就只进后端日志。
-                send_log=send_log if send_log is not None else logger.info,
-            )
+            # 今天不在运行日的实例不交给装饰钩子：钩子看到的是今天真要跑的队列（剔空了 M9A
+            # 就不补启动 / 关闭游戏）。钩子自己按固定规则补回的同一实例（受管任务）照常跑，
+            # 不受运行日影响；其余的仍按原位置交给核心，由核心在建计划前排除、记成跳过
+            # （不校验选项），全被排除时计划为空。引擎判出的集合经 off_day_scope 交给钩子，
+            # 钩子另读快照自动补任务时用它，不必自己再判一次星期。
+            off_day_set = set(off_day_ids) & set(task_ids)
+            with off_day_scope(off_day_ids):
+                decorated_ids, decorated_options = flavor.decorate_selection(
+                    interface_model,
+                    [task_id for task_id in task_ids if task_id not in off_day_set],
+                    {
+                        key: value
+                        for key, value in task_options.items()
+                        if key not in off_day_set
+                    },
+                    script_config=self.script_config,
+                    user_config=self.cur_user_config,
+                    resource_name=resource_name,
+                    # 本方法在工作线程里跑：没给线程安全的回调就只进后端日志。
+                    send_log=send_log if send_log is not None else logger.info,
+                )
+            off_day_set -= set(decorated_ids)
+            off_day_extra = [task_id for task_id in task_ids if task_id in off_day_set]
+            task_ids = [*decorated_ids, *off_day_extra]
+            task_options = {
+                **decorated_options,
+                **{
+                    task_id: task_options[task_id]
+                    for task_id in off_day_extra
+                    if task_id in task_options
+                },
+            }
             plan = MaaFWRunnerService().build_plan(
                 self.project_path,
                 interface_model,
@@ -1170,6 +1360,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 secret_inputs=(task_snapshot or {}).get(SECRET_INPUTS_SNAPSHOT_KEY),
                 # 特调声明不回落 default 的字符串字段（M9A 的自定义兑换码）
                 no_default_fallback_inputs=no_default_fallback_inputs(flavor),
+                excluded_task_reasons=dict.fromkeys(off_day_extra, off_day_reason),
             )
             plan = _mark_nonfatal_tasks(_mark_abort_round_tasks(plan, flavor), flavor)
             return _with_skipped_tasks(
@@ -1182,7 +1373,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 or ALL_TASKS_SKIPPED_MESSAGE in message
             ):
                 # 队列里只剩虚影时「没有可执行任务」说不清原因，把对不上的任务名带上；
-                # 只剩不可选任务时同理（前面的「已跳过」行在用户日志里，报错里看不到）。
+                # 只剩不可选任务时同理（前面的「已跳过」行在账号日志里，报错里看不到）。
                 # 别的报错（拆用户、找不到 controller……）与它们无关，不附加
                 if missing_skips:
                     names = "、".join(
@@ -1199,7 +1390,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
     ) -> tuple[str | None, str | None]:
         """``(交给建计划的 controller 名, 实际生效的 resource 名)``，口径见 ``resolve_run_selection``。
 
-        用户在脚本页显式选的 controller 优先。这里曾把「配了模拟器」排在前面，于是先在 ADB
+        用户在托管页显式选的 controller 优先。这里曾把「配了模拟器」排在前面，于是先在 ADB
         模式下选过模拟器、之后把控制方式改成 Win32 的用户会被静默改回 ADB：Emulator.Id 还留着
         旧值（Win32 分支下模拟器下拉被隐藏，用户没有入口清它），运行时回落到第一个 Adb
         controller，按 Win32 编排的任务被 run_plan 过滤掉，或者直接报「当前 controller/resource
@@ -1222,6 +1413,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             address, device_info = await self._resolve_adb_address()
             adb_path = await self._resolve_adb_path(address, device_info)
             await self._ensure_game_updated(address, adb_path)
+            await self._ensure_logged_in(address, adb_path)
             adb_profile = await self._build_adb_control_profile()
             return MaaFWDeviceConfig(
                 type="Adb",
@@ -1236,6 +1428,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             )
 
         if plan.controllerType == "Win32":
+            await self._ensure_logged_in("", None)
             controller = _find_controller(interface_model, plan.controllerName)
             win32_config = controller.win32
             mouse = win32_config.mouse if win32_config else None
@@ -1314,12 +1507,12 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             self._append_log(
                 f"项目里识别到多个游戏包名（{'、'.join(resolution.candidates)}），"
                 "无法确定用哪个，本次不随模拟器启动游戏；"
-                "需要的话在脚本管理页填写游戏包名"
+                "需要的话在托管管理页填写游戏包名"
             )
         else:
             self._append_log(
                 "未能从项目里识别出游戏包名，本次不随模拟器启动游戏；"
-                "需要的话在脚本管理页填写游戏包名"
+                "需要的话在托管管理页填写游戏包名"
             )
         return ""
 
@@ -1327,11 +1520,11 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         if self._cached_adb_address is not None:
             return self._cached_adb_address, self._cached_device_info
         if self.emulator_manager is None:
-            raise RuntimeError("当前 controller 需要 ADB，请在脚本管理页选择模拟器")
+            raise RuntimeError("当前 controller 需要 ADB，请在托管管理页选择模拟器")
 
         emulator_index = self.script_config.Emulator.Index
         if emulator_index in ("", "-"):
-            raise RuntimeError("当前 controller 需要 ADB，请在脚本管理页选择模拟器实例")
+            raise RuntimeError("当前 controller 需要 ADB，请在托管管理页选择模拟器实例")
 
         package_name = await self._resolve_game_package()
         self._launched_package_name = package_name
@@ -1393,7 +1586,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                         )
                         return self._cached_adb_path
 
-        derived_path = self._derive_adb_path_from_emulator_config()
+        derived_path = await self._derive_adb_path_from_emulator_config()
         if derived_path is not None and derived_path.exists():
             self._cached_adb_path = str(derived_path)
             self._append_log(
@@ -1407,10 +1600,34 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         )
         return None
 
+    def _resolve_adb_path_by_toolkit(self, address: str) -> str | None:
+        """按设备地址问 MaaFW Toolkit 要 adb 路径（与 worker 的发现规则同一套）。
+
+        ``_resolve_adb_path`` 只认脚本配置、模拟器管理器与安装目录；通用模拟器把 adb 放在
+        别的文件名下（BlueStacks 的 ``HD-Adb.exe``）时推不出来，而 MaaFW Runner 本来就会
+        按地址发现。登录钩子跑在 Runner 之前，先在这里补上，别让钩子退回 PATH 里的 ``adb``。
+        拿不到（没装 Toolkit、列表里没有这个地址）就返回 ``None``，调用方保持原行为。
+        """
+
+        if not address:
+            return None
+        try:
+            from maa.toolkit import Toolkit
+        except Exception:  # noqa: BLE001 - 没有 Toolkit 时交给 Runner 自己发现
+            return None
+        with suppress(Exception):
+            for device in Toolkit.find_adb_devices():
+                if str(getattr(device, "address", "")) != address:
+                    continue
+                path = Path(str(getattr(device, "adb_path", "") or ""))
+                if path.name and path.exists():
+                    return str(path)
+        return None
+
     async def _ensure_game_updated(self, address: str, adb_path: str | None) -> None:
         """模拟器启动后、第一个任务下发前，调特调的游戏更新钩子（契约见 flavor.py）。
 
-        每个用户每次运行只调一次。钩子判定要手动更新时抛 ``_MaaFWGameUpdateRequired``，
+        每个账号每次运行只调一次。钩子判定要手动更新时抛 ``_MaaFWGameUpdateRequired``，
         由 main_task 判失败且不重试；钩子自己出错只记警告，照常运行。
         """
 
@@ -1427,9 +1644,9 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
 
         self._append_log("正在检查游戏客户端更新")
         try:
-            # 魔改 AVD 实例：钩子在宿主进程里调 adb（game_apk），改走 MAS 私有 server，
+            # ModAVD 实例：钩子在宿主进程里调 adb（game_apk），改走 ``modavd adb``（ModAVD 的私有 server），
             # 不落到 5037；其余模拟器不接管
-            with adb_runner_scope(await resolve_host_adb(self)):
+            with _utils_game_apk.adb_runner_scope(await resolve_host_adb(self)):
                 result = await hook(
                     script_config=self.script_config,
                     resource_name=self.run_plan.resourceName,
@@ -1448,7 +1665,58 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         if result.status == "NeedManualUpdate":
             raise _MaaFWGameUpdateRequired(result.message)
 
-    def _derive_adb_path_from_emulator_config(self) -> Path | None:
+    async def _ensure_logged_in(self, address: str, adb_path: str | None) -> None:
+        """模拟器启动后、第一个任务下发前，调特调的运行前登录钩子（契约见 flavor.py）。
+
+        每个账号每次运行只调一次，紧跟游戏更新检查之后。钩子判定本次无法继续时抛
+        ``MaaFWLoginRequired``，按普通失败结算、照常重试；钩子实现里的其它异常同样按失败
+        处理，原因附在异常原文后面。没实现钩子（通用 MaaFW）时什么都不做。
+        """
+
+        if self._login_checked:
+            return
+        hook = resolve_login_hook(self.script_config)
+        if hook is None or self.run_plan is None:
+            return
+
+        if adb_path is None and address:
+            # 登录钩子跑在 worker 之前，用不到 Runner 的按地址发现；宿主先把这条兜上，
+            # 否则钩子只能拿 PATH 里的 ``adb``（通用模拟器自带的多半叫 HD-Adb.exe）。
+            adb_path = await asyncio.to_thread(
+                self._resolve_adb_path_by_toolkit, address
+            )
+            if adb_path:
+                self._append_log(
+                    f"ADB 路径选择: MaaFW Toolkit 按地址发现; 路径={adb_path}"
+                )
+
+        async def report(text: str) -> None:
+            self._append_log(text)
+
+        try:
+            message = await hook(
+                script_config=self.script_config,
+                user_config=self.cur_user_config,
+                resource_name=self.run_plan.resourceName,
+                package_name=self._launched_package_name,
+                adb_path=adb_path,
+                adb_address=address,
+                progress=report,
+                host_adb=await resolve_host_adb(self),
+            )
+        except MaaFWLoginRequired:
+            raise
+        except Exception as exc:
+            logger.opt(exception=True).warning(f"运行前登录钩子异常: {exc}")
+            raise MaaFWLoginRequired(f"运行前登录出错：{exc}") from exc
+
+        if message:
+            self._append_log(str(message))
+        # 登录成功才记「已登录」：失败时保持未完成，外层重试会重新走这个钩子，
+        # 不允许带着没登录（或登录到别的账号）的状态下发任务。
+        self._login_checked = True
+
+    async def _derive_adb_path_from_emulator_config(self) -> Path | None:
         emulator_id = self.script_config.Emulator.Id
         if emulator_id == "-":
             return None
@@ -1461,8 +1729,9 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             if resolve_device is not None and emulator_index not in ("", "-"):
                 device_ref = resolve_device(emulator_index)
                 if device_ref is not None and device_ref.emulator_type == "avd":
-                    # 魔改 AVD 的 adb 在 SDK 的 platform-tools 里（认 sdkRoot），不在主程序旁边
-                    return _avd_adb_path(device_ref.manager_path)
+                    # ModAVD 的 adb 问 modavd（``modavd list`` 的 adb_exe），不在主程序旁边
+                    adb_info = await self.emulator_manager.avd_adb_info(emulator_index)
+                    return Path(adb_info.adb_exe)
                 if device_ref is not None and device_ref.manager_path:
                     return Path(device_ref.manager_path).parent / "adb.exe"
 
@@ -1485,14 +1754,16 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             self._cached_adb_profile = MaaFWAdbControlProfile(None, False, False, {})
             return self._cached_adb_profile
 
-        # 魔改 AVD 在下面的 try 之外：它没有退回默认配置这条路（截图不许回落到普通 adb），
+        # ModAVD 在下面的 try 之外：它没有退回默认配置这条路（截图不许回落到普通 adb），
         # 构造不出 AVDExtras 配置就直接报错
         avd_ref = None
         with suppress(Exception):
             resolve_device = getattr(self.emulator_manager, "resolve_device", None)
             avd_ref = resolve_device(emulator_index) if resolve_device else None
         if avd_ref is not None and avd_ref.emulator_type == "avd":
-            self._cached_adb_profile = self._build_avd_adb_profile(avd_ref)
+            self._cached_adb_profile = await self._build_avd_adb_profile(
+                avd_ref, emulator_index
+            )
             return self._cached_adb_profile
 
         try:
@@ -1560,44 +1831,50 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         return self._cached_adb_profile
 
     def _mod_avd_open_kwargs(self) -> dict[str, Any]:
-        """Emulator 2.0 门面的 ``open`` 要知道调用方能不能用魔改 AVD（MaaFW 脚本一律放行）；
+        """Emulator 2.0 门面的 ``open`` 要知道调用方能不能用 ModAVD（MaaFW 脚本一律放行）；
         旧式模拟器管理器不收这个参数。"""
-        from app.utils.emulator2.facade import Emulator2Manager
+        from app.utils import emulator2 as _utils_emulator2
 
-        if isinstance(self.emulator_manager, Emulator2Manager):
+        if isinstance(self.emulator_manager, _utils_emulator2.facade.Emulator2Manager):
             return {"allow_mod_avd": True}
         return {}
 
-    def _build_avd_adb_profile(self, device_ref: Any) -> MaaFWAdbControlProfile:
-        """魔改 AVD：只给 AVDExtras 截图，推流开关走私有 adb server。任何一步不成立都抛错。"""
-        from app.utils.emulator2.avd.components import (
-            adb_server_port,
-            root_from_manager_exe,
-        )
-        from app.utils.emulator2.avd.constants import console_port
-        from app.utils.emulator2.avd.maafw_extras import build_maafw_avd_config
+    async def _build_avd_adb_profile(
+        self, device_ref: Any, emulator_index: str
+    ) -> MaaFWAdbControlProfile:
+        """ModAVD：只给 AVDExtras 截图，推流开关走私有 adb server。任何一步不成立都抛错。
+
+        adb 程序、私有 server 端口、控制台端口都问 modavd（``modavd list``；根目录可以设 ``portBase``
+        换一段端口），截图共享内存按控制台端口命名。
+        """
+        from app.utils import emulator2 as _utils_emulator2
 
         capability = build_adb_emulator_extra_capabilities().get("avd", {})
         if not capability.get("screencap"):
             raise RuntimeError(
                 "当前 MaaFW 运行时不带模拟器截图增强（MaaAdbControlUnit），"
-                "魔改 AVD 上截图不能回落到普通 adb，本次不运行"
+                "ModAVD 上截图不能回落到普通 adb，本次不运行"
             )
-        adb_path = _avd_adb_path(device_ref.manager_path)
+        adb_info = await self.emulator_manager.avd_adb_info(emulator_index)
+        if adb_info is None:
+            raise RuntimeError(f"设备 {emulator_index} 不是 ModAVD 实例")
+        adb_path = Path(adb_info.adb_exe)
         if not adb_path.is_file():
-            raise RuntimeError(f"找不到魔改 AVD 的 adb：{adb_path}")
-        root = root_from_manager_exe(device_ref.manager_path)
-        console = console_port(device_ref.native_index)
-        config = build_maafw_avd_config(adb_path, adb_server_port(root), console)
+            raise RuntimeError(f"找不到 ModAVD 的 adb：{adb_path}")
+        console = adb_info.ports.console
+        config = _utils_emulator2.avd.maafw_extras.build_maafw_avd_config(
+            adb_path, adb_info.adb_server_port, console
+        )
         self._append_log(
-            f"魔改 AVD 截图走 AVDExtras（共享内存 SHM_videmulator{console}），不回落普通 adb"
+            f"ModAVD 截图走 AVDExtras（共享内存 SHM_videmulator{console}），不回落普通 adb"
         )
         return MaaFWAdbControlProfile("avd", True, False, config)
 
     async def _script_adb_env(self) -> dict[str, str]:
-        """魔改 AVD 实例上叠加给 worker（agent 与它们起的 adb 继承）和 pretask 的环境变量：
-        ``ANDROID_ADB_SERVER_PORT=<scriptAdbServerPort>``（默认 20049）。脚本用 SDK 的新版 adb，
-        放在 5037 上会和雷电 / MuMu 自带的旧版 adb 互杀 server。其余模拟器返回空字典。"""
+        """ModAVD 实例上叠加给 worker（agent 与它们起的 adb 继承）和 pretask 的环境变量：
+        ``ANDROID_ADB_SERVER_PORT=<script_adb_server_port>``（``modavd servers`` 报的，默认 20049）。
+        脚本用 SDK 的新版 adb，放在 5037 上会和雷电 / MuMu 自带的旧版 adb 互杀 server；端口问不到时报错。
+        其余模拟器返回空字典。"""
         emulator_index = self.script_config.Emulator.Index
         if self.script_config.Emulator.Id == "-" or emulator_index in ("", "-"):
             return {}
@@ -1607,38 +1884,43 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             device_ref = resolve_device(emulator_index) if resolve_device else None
         if device_ref is None or device_ref.emulator_type != "avd":
             return {}
-        from app.utils.emulator2.avd import host
-        from app.utils.emulator2.avd.components import (
-            root_from_manager_exe,
-            script_adb_env,
-        )
+        from app.utils import emulator2 as _utils_emulator2
 
-        root = root_from_manager_exe(device_ref.manager_path)
-        # 先由 MAS 以脱离方式起好：worker 里的 adb 顺手拉起的 server 会继承 worker 的输出管道
+        root = _utils_emulator2.avd.components.root_from_manager_exe(
+            device_ref.manager_path
+        )
+        # 先由 modavd 以脱离方式起好：worker 里的 adb 顺手拉起的 server 会继承 worker 的输出管道
         try:
-            await host.ensure_script_adb_server(root)
-        except host.ScriptAdbPortConflict:
+            await _utils_emulator2.avd.host.ensure_script_adb_server(root)
+        except _utils_emulator2.avd.host.ScriptAdbPortConflict:
             raise  # 端口被别的程序占着，worker 里的 adb 连上去只会一直失败，直接报给用户
-        except Exception:  # noqa: BLE001 - 起不来就交给 worker 自己的 adb
-            pass
-        return script_adb_env(root)
+        except Exception as exc:  # noqa: BLE001 - 见下
+            # 这次没问成 modavd：之前问到过端口就接着用（server 交给 worker 的 adb 起），没问到过就把原因报出去
+            if not _utils_emulator2.avd.host.script_adb_port_known(root):
+                raise
+            logger.warning(
+                f"modavd servers 这次失败，沿用之前报的脚本专用 adb 端口: {exc}"
+            )
+        return _utils_emulator2.avd.host.script_adb_env(root)
 
     def _check_avd_runtime_version(self, maafw_version: str | None) -> None:
-        """魔改 AVD 要 AVDExtras：运行环境的 MaaFramework 低于 5.7.0 时明确报错，不让它静默回落。"""
+        """ModAVD 要 AVDExtras：运行环境的 MaaFramework 低于 5.7.0 时明确报错，不让它静默回落。"""
         profile = self._cached_adb_profile
         if profile is None or profile.emulator_type != "avd":
             return
-        from app.utils.emulator2.avd.maafw_extras import avd_extras_supported
+        from app.utils import emulator2 as _utils_emulator2
 
-        supported = avd_extras_supported(maafw_version)
+        supported = _utils_emulator2.avd.maafw_extras.avd_extras_supported(
+            maafw_version
+        )
         if supported is False:
             raise RuntimeError(
-                f"项目使用的 MaaFramework {maafw_version} 低于 5.7.0，不支持魔改 AVD 的截图通道"
+                f"项目使用的 MaaFramework {maafw_version} 低于 5.7.0，不支持 ModAVD 的截图通道"
                 "（AVDExtras）；请把项目更新到带 MaaFramework 5.7.0 以上的版本"
             )
         if supported is None:
             self._append_log(
-                "认不出项目使用的 MaaFramework 版本，无法预先确认是否支持魔改 AVD 截图通道"
+                "认不出项目使用的 MaaFramework 版本，无法预先确认是否支持 ModAVD 截图通道"
                 "（AVDExtras，5.7.0 起）；不支持时连接会直接失败"
             )
 
@@ -1666,7 +1948,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
     def _resolve_adb_screencap_methods(self, profile: MaaFWAdbControlProfile) -> int:
         extra_method = _ADB_SCREENCAP_EMULATOR_EXTRAS
         if profile.emulator_type == "avd":
-            # 魔改 AVD 只给 AVDExtras，不让测速有机会选普通 adb（约 250 ms）
+            # ModAVD 只给 AVDExtras，不让测速有机会选普通 adb（约 250 ms）
             return extra_method
         if profile.emulator_type in {"ldplayer", "mumu"}:
             default_methods = _ADB_SCREENCAP_DEFAULT
@@ -1698,7 +1980,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             # 文本已改走 ldconsole，见 _ADB_INPUT_LDPLAYER_CONSOLE_TEXT
             return _ADB_INPUT_LDPLAYER_CONSOLE_TEXT
         if profile.emulator_type in {"ldplayer", "mumu", "avd"}:
-            # 魔改 AVD：AVDExtras 没有输入，默认会选中 Maatouch（官方镜像上 minitouch 不可用）
+            # ModAVD：AVDExtras 没有输入，默认会选中 Maatouch（官方镜像上 minitouch 不可用）
             return _ADB_INPUT_DEFAULT
 
         configured = int(self.script_config.Device.AdbInputMethods)
@@ -1887,16 +2169,24 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         # 密码字段（PI v2.10.0）的原文会随 override 进原生日志与 worker 输出：复制、转发、
         # 摘录失败原因前都换成占位（协议要求不得把原文写进日志）。
         secrets = self._secret_log_variants()
+        self._stdout_native_errors = []
+        self._attempt_native_errors = []
         prepare_cancel_event = threading.Event()
-        # 与运行前更新 / 预检同一份解析：脚本级 Update.ProxyAddress 优先，留空跟随
+        # 与运行前更新 / 预检同一份解析：托管级 Update.ProxyAddress 优先，留空跟随
         # 全局。运行时装依赖也走它，否则「更新能走代理、真跑时装不上」。
         proxy_url = resolve_update_proxy_url(self.script_config)
+        process_scope = current_process_scope.get()
 
         def _prepare_environment_with_proxy() -> MaaFWRunnerEnvironment:
             # 代理作用域按线程登记，要在 to_thread 的目标函数体内进入：池的 uv /
             # pip 子进程、以及这里派生出的 worker 环境（worker 内的 agent pip 与
             # 项目 agent 再从它继承）都从 strip_host_python_environment 拿到代理变量。
-            with subprocess_proxy_scope(proxy_url):
+            with (
+                subprocess_proxy_scope(proxy_url),
+                install_process_factory_scope(
+                    process_scope.popen if process_scope is not None else None
+                ),
+            ):
                 return service.prepare_environment(
                     self.project_path,
                     runtime_pool_root=runtime_pool_root,
@@ -1905,16 +2195,23 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     lease_ttl_seconds=max(
                         600, int(self.script_config.Run.RunTimeLimit or 120) * 60 + 600
                     ),
-                    import_paths=[SOURCE_ROOT],
+                    import_paths=[Config.source_path],
                     send_log=send_runner_log,
                     cancel_event=prepare_cancel_event,
                 )
 
         prepare_environment_task = asyncio.create_task(
-            asyncio.to_thread(_prepare_environment_with_proxy)
+            process_scope.run_update_worker(
+                _prepare_environment_with_proxy,
+                cancel=prepare_cancel_event.set,
+                release_cancelled=service.release_environment,
+            )
+            if process_scope is not None
+            else asyncio.to_thread(_prepare_environment_with_proxy)
         )
         try:
-            runner_environment = await asyncio.shield(prepare_environment_task)
+            with self._run_record.stage(STAGE_ENVIRONMENT):
+                runner_environment = await asyncio.shield(prepare_environment_task)
         except asyncio.CancelledError:
             # 取消要传进安装线程：置位令牌后正在跑的 uv/pip 子进程会被终止。
             # 然后只等有限时间——后端关机时 Runtime 只给几秒，等不到就放弃，
@@ -1931,8 +2228,10 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         history_dir = Path(self._history_temp.name) / uuid.uuid4().hex
         await asyncio.to_thread(history_dir.mkdir, parents=True, exist_ok=True)
         history_stamp = "run"
-        job_path: Path | None = None
         worker_id: str | None = None
+        event_server: WorkerEventServer | None = None
+        # 事件通道建不起来时的原因：worker.log 建好后写进去（这次运行退回 stdout 传事件）
+        event_server_failure: str | None = None
         try:
             self._check_avd_runtime_version(runner_environment.maafw_version)
             runner_plan = self.run_plan
@@ -1956,25 +2255,40 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 task_time_limit_overrides=task_time_limit_overrides,
                 loop_guard=loop_guard,
             )
-            work_dir = _maafw_runner_jobs_dir()
-            job_path = await asyncio.to_thread(
-                service.write_job_file, payload, work_dir
+            # job 经 worker 的 stdin 交过去、不再落盘；升级前的版本写过 job 文件，宿主与 worker
+            # 一起被硬杀时会留在盘上（里面可能有解密后的密码选项），照旧清掉。
+            await asyncio.to_thread(_sweep_legacy_runner_jobs)
+            # 事件（日志、结果）走独立通道（Windows 命名管道）；建不起来就让 worker 照旧写
+            # stdout，这次运行不受影响。没有这条通道的平台直接用 stdout，不记。
+            if event_channel_supported():
+                try:
+                    event_server = WorkerEventServer.open()
+                except OSError as exc:
+                    event_server_failure = (
+                        f"MaaFW 事件通道建立失败（{exc!r}），本次运行事件改走标准输出"
+                    )
+                    logger.warning(event_server_failure)
+            job_bytes = encode_job(
+                payload,
+                event_channel=event_server.spec if event_server is not None else None,
             )
-            # 魔改 AVD 实例：worker 及其 agent、adb 子进程的 adb 走脚本专用 server。
+            # ModAVD 实例：worker 及其 agent、adb 子进程的 adb 走脚本专用 server。
             # 另拷一份，不改运行环境对象里那份（可能被缓存复用）
             script_env = await self._script_adb_env()
-            worker_env = (
-                {**runner_environment.env, **script_env}
-                if script_env
-                else runner_environment.env
-            )
-            process = await asyncio.create_subprocess_exec(
+            worker_env = {
+                **runner_environment.env,
+                **script_env,
+                # worker 起 agent 时把 maafw 的 pip 约束文件写在这里（AUTO-MAS 自己的数据目录，
+                # 不进项目视图），见 runner._inject_agent_pip_constraint。
+                AGENT_PIP_CONSTRAINT_DIR_ENV: str(_maafw_agent_constraints_dir()),
+            }
+            process = await create_subprocess(
                 str(runner_environment.python_executable),
                 "-m",
                 "app.task.MaaFW.tools.core.runner.worker",
-                str(job_path),
                 cwd=str(Path.cwd()),
                 env=worker_env,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 # 默认 64 KiB：agent 原样转发的输出、原生 ERROR 日志里整份 pipeline JSON
@@ -1983,9 +2297,8 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             )
             worker_id = service.register_worker(process)
         except BaseException:
-            if job_path is not None:
-                with suppress(Exception):
-                    await asyncio.to_thread(job_path.unlink)
+            if event_server is not None:
+                event_server.close()
             with suppress(Exception):
                 await asyncio.to_thread(service.release_environment, runner_environment)
             service.unregister_worker(worker_id)
@@ -2014,6 +2327,12 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     await asyncio.to_thread(framework_log_writer.close)
                 framework_log_writer = None
             self._append_log(f"MaaFW worker 日志创建失败: {exc}")
+        except BaseException:
+            # 在这里被停止：事件通道还没交给读取任务、下面的收尾也走不到，先关掉它（worker
+            # 由 _run_maafw 结束）。不关的话管道句柄留在宿主里一直不释放。
+            if event_server is not None:
+                event_server.close()
+            raise
 
         def write_framework_log(source: str, message: str) -> None:
             if framework_log_writer is None:
@@ -2024,9 +2343,74 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         redaction_notice = self._log_redaction_notice()
         if redaction_notice:
             write_framework_log("runner", redaction_notice)
+        if event_server_failure:
+            write_framework_log("runner", event_server_failure)
+
+        def handle_event(event: dict[str, Any]) -> None:
+            """worker 发来的一个协议事件（事件通道或 stdout 退回格式，已打码），按类型分发。"""
+
+            nonlocal result_payload
+            event_type = event.get("type")
+            if event_type == "log":
+                message = str(event.get("message") or "")
+                write_framework_log("runner", message)
+                # 去向由 worker 定好（audience）；旧格式事件不带，按原来的文案规则判
+                if event_audience(event) == AUDIENCE_UI:
+                    self._append_log(_framework_ui_message(message))
+            elif event_type == "result" and isinstance(event.get("data"), dict):
+                result_payload = event["data"]
+                result_received.set()
+            elif event_type == RUN_RECORD_EVENT_TYPE:
+                # 结构化运行记录：只进专项记录，不进日志
+                self._on_run_record_event(event.get("data"))
+            elif event_type == "error":
+                message = str(event.get("message") or "")
+                write_framework_log("runner-error", message)
+                # Keep the complete error in the per-run framework log,
+                # but apply the same native-noise filter as ordinary
+                # framework diagnostics.  Worker error events can contain
+                # an entire native parser/backtrace blob and must not
+                # flood the user-facing task log.
+                if event_audience(event) == AUDIENCE_UI:
+                    self._append_log(_framework_ui_message(message))
+
+        async def read_events() -> None:
+            """读事件通道：worker 打开管道、核对令牌后逐条分发；读到 EOF（worker 关闭管道或已退出、
+            已写进去的都读完了）时结束。"""
+
+            if event_server is None:
+                return
+            processed = 0
+            try:
+                async for event in event_server.events(
+                    lambda note: write_framework_log("runner", note)
+                ):
+                    processed += 1
+                    if processed % _RELAY_YIELD_EVERY_LINES == 0:
+                        await asyncio.sleep(0)  # 同 read_stdout：别独占事件循环
+                    handle_event(_redact_worker_event(event, secrets))
+            finally:
+                # 不再读了就立刻关掉：worker 再写会出错、改走 stdout，不会对着没人读的管道卡住
+                event_server.close()
+
+        async def feed_job() -> None:
+            """把 job 写进 worker 的 stdin 再关掉；worker 先退出时写不进去，记一句就算了。"""
+
+            stdin = process.stdin
+            if stdin is None:
+                return
+            try:
+                stdin.write(job_bytes)
+                await stdin.drain()
+            except (OSError, RuntimeError) as exc:
+                write_framework_log(
+                    "runner", f"MaaFW job 写入 worker 标准输入失败: {exc!r}"
+                )
+            finally:
+                with suppress(Exception):
+                    stdin.close()
 
         async def read_stdout() -> None:
-            nonlocal result_payload
             if process.stdout is None:
                 return
             processed = 0
@@ -2054,33 +2438,17 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     line = _decode_subprocess_output(raw_line).strip()
                 if not line:
                     continue
+                # 事件通道连上后 stdout 只剩原生诊断；通道建不起来、或中途断了，worker 把
+                # 协议事件照旧一行一个 JSON 写在这里。
                 event = _parse_worker_protocol_line(line, secrets)
                 if event is None:
                     line = redact_secret_text(line, secrets)
                     write_framework_log("worker-stdout", line)
+                    self._note_native_error(line)
                     if _should_forward_framework_log(line):
                         self._append_log(_framework_ui_message(line))
                     continue
-
-                event_type = event.get("type")
-                if event_type == "log":
-                    message = str(event.get("message") or "")
-                    write_framework_log("runner", message)
-                    if _should_forward_framework_log(message):
-                        self._append_log(_framework_ui_message(message))
-                elif event_type == "result" and isinstance(event.get("data"), dict):
-                    result_payload = event["data"]
-                    result_received.set()
-                elif event_type == "error":
-                    message = str(event.get("message") or "")
-                    write_framework_log("runner-error", message)
-                    # Keep the complete error in the per-run framework log,
-                    # but apply the same native-noise filter as ordinary
-                    # framework diagnostics.  Worker error events can contain
-                    # an entire native parser/backtrace blob and must not
-                    # flood the user-facing task log.
-                    if _should_forward_framework_log(message):
-                        self._append_log(_framework_ui_message(message))
+                handle_event(event)
 
         async def read_stderr() -> None:
             if process.stderr is None:
@@ -2100,15 +2468,24 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                     continue
                 line = redact_secret_text(line, secrets)
                 write_framework_log("worker-stderr", line)
+                self._note_native_error(line)
                 stderr_lines.append(line)
                 del stderr_lines[:-20]
 
+        feed_task = asyncio.create_task(feed_job())
+        events_task = asyncio.create_task(read_events())
         stdout_task = asyncio.create_task(read_stdout())
         stderr_task = asyncio.create_task(read_stderr())
 
         async def drain_readers(*, propagate_errors: bool) -> None:
+            # worker 已经退出（或已被结束）：stdin 不用再写。事件通道把管道里剩下的读完、读到
+            # EOF 就结束（写的一方没了，已写进去的照样读得出）；worker 从没打开过管道的话立刻
+            # 结束，不再等。第二次调用时读取任务都已结束，这里不会再等。
+            feed_task.cancel()
+            if event_server is not None:
+                event_server.worker_exited()
             _, pending_readers = await asyncio.wait(
-                (stdout_task, stderr_task),
+                (stdout_task, stderr_task, events_task),
                 timeout=5.0,
             )
             for task in pending_readers:
@@ -2116,8 +2493,10 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             reader_results = await asyncio.gather(
                 stdout_task,
                 stderr_task,
+                events_task,
                 return_exceptions=True,
             )
+            await asyncio.gather(feed_task, return_exceptions=True)
             if propagate_errors:
                 for result in reader_results:
                     if isinstance(result, Exception):
@@ -2132,6 +2511,8 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             elif self.runner_process is process:
                 self.runner_process = None
             await drain_readers(propagate_errors=False)
+            if event_server is not None:
+                event_server.close()
             if framework_log_writer is not None:
                 try:
                     await asyncio.to_thread(framework_log_writer.close)
@@ -2151,6 +2532,16 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             else:
                 if copied:
                     self._append_log(f"MaaFW 原生日志已保存: {native_log_path}")
+            # 资源包加载失败时找原因用：原生日志副本是 UTF-8、已打码，优先用它；worker stdout
+            # 里同一行按控制台代码页转过，非 ASCII 的节点名 / 路径可能已成了「?」。
+            native_errors = (
+                await asyncio.to_thread(read_native_error_lines, native_log_path)
+                if native_log_path.is_file()
+                else []
+            )
+            self._attempt_native_errors = native_errors or list(
+                self._stdout_native_errors
+            )
             # 项目自己写的日志本次新增的部分：与 .maafw.log 同目录同前缀，按脚本全部用户的密码打码。
             project_log_path = history_dir / f"{history_stamp}.project.log"
             try:
@@ -2198,8 +2589,6 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                         )
                     )
             with suppress(Exception):
-                await asyncio.to_thread(job_path.unlink)
-            with suppress(Exception):
                 await asyncio.to_thread(service.release_environment, runner_environment)
             service.unregister_worker(worker_id)
 
@@ -2218,8 +2607,17 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             )
         raise RuntimeError(message)
 
+    def _note_native_error(self, line: str) -> None:
+        """worker 转来的一行是原生 ERR 行就留下（``[json=`` 起丢掉、有条数上限）；续行不要。"""
+
+        excerpt = native_error_excerpt(line)
+        if excerpt is None:
+            return
+        self._stdout_native_errors.append(excerpt)
+        del self._stdout_native_errors[:-MAX_NATIVE_ERROR_LINES]
+
     def _run_password_values(self) -> list[str]:
-        """本次运行要打码的密码值：计划里 password 字段的值 + 该用户快照里全部密文解开的值
+        """本次运行要打码的密码值：计划里 password 字段的值 + 该账号快照里全部密文解开的值
         （项目撤掉了 password 标记的字段建计划时照样解开，见 option_secrets）。"""
 
         if self.run_plan is None or self.interface_model is None:
@@ -2236,7 +2634,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         return secret_log_variants(self._run_password_values())
 
     def _project_log_secret_variants(self, plan_variants: list[str]) -> list[str]:
-        """项目日志不一定是本次运行的用户写的（上一个用户留下的片段也可能落在本次新增里），
+        """项目日志不一定是本次运行的用户写的（上一个账号留下的片段也可能落在本次新增里），
         所以按脚本全部用户的密码打码，再并上本次运行计划里的。"""
 
         try:
@@ -2337,13 +2735,34 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env.update(self.run_plan.piEnv)
-        # 魔改 AVD 实例：pretask 若用 adb，也走脚本专用 server（同 worker）
+        # ModAVD 实例：pretask 若用 adb，也走脚本专用 server（同 worker）
         env.update(await self._script_adb_env())
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        # 运行前设置没有自己的时限设置：沿用本托管的「单次运行时间限制」（RunTimeLimit），
+        # 一次尝试里全部运行前设置合计不超过它（MaaFW 豁免了 HardTimeLimit，这里是它缺的外层兜底；
+        # worker 那一段另起计时，见 ``_run_maafw``）。
+        limit_minutes = self.script_config.Run.RunTimeLimit or 120
+        loop = asyncio.get_running_loop()
+        pretasks_started_at = loop.time()
+        deadline = pretasks_started_at + float(limit_minutes) * 60
+        secret_variants = self._secret_log_variants()
         for pretask in self.run_plan.pretasks:
             display_name = _task_display_name(pretask)
+            if loop.time() >= deadline:
+                # 前面的运行前设置已经用完时限：这一条不再启动（启动了也只会被立刻结束）
+                self._append_log(
+                    f"运行前设置合计已用 {int(loop.time() - pretasks_started_at)} 秒，"
+                    f"超过单次运行时间限制（{limit_minutes} 分钟），"
+                    f"不再启动运行前设置 {display_name}",
+                    warning=True,
+                )
+                raise MaaFWPretaskError(
+                    f"运行前设置「{display_name}」未启动：运行前设置合计已超过单次运行时间限制 "
+                    f"{limit_minutes} 分钟"
+                )
             self._append_log(f"开始应用运行前设置: {display_name}")
-            process = await asyncio.create_subprocess_exec(
+            started_at = loop.time()
+            process = await create_subprocess(
                 pretask.executable,
                 *pretask.args,
                 cwd=self.run_plan.path,
@@ -2353,44 +2772,114 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 creationflags=creationflags,
             )
             self.pretask_process = process
+            # 输出按行实时进运行日志（以前 communicate() 要等进程结束才一次性写出）；末尾
+            # 若干行另留一份，失败时从里面摘原因。
+            tail: list[str] = []
+
+            def write_line(text: str, tail: list[str] = tail) -> None:
+                tail.append(text)
+                if len(tail) > 200:
+                    del tail[:-200]
+                self._append_log(f"[运行前设置] {text}")
+
+            # 打码放在 pump 里做：detach 之后改写后端日志的输出也要过同一套打码
+            pump = _PretaskOutputPump(
+                write_line,
+                redact=lambda line: redact_secret_text(line, secret_variants),
+            )
+            reader = asyncio.create_task(pump.run(process.stdout))
+            timed_out = False
+            held = False
             try:
-                output, _ = await process.communicate()
+                exited = await _wait_pretask_exit(process, deadline - loop.time())
+                if not exited:
+                    timed_out = True
+                    self._append_log(
+                        f"运行前设置 {display_name} 运行了 "
+                        f"{int(loop.time() - started_at)} 秒仍未结束，运行前设置合计已用 "
+                        f"{int(loop.time() - pretasks_started_at)} 秒，超过单次运行时间限制"
+                        f"（{limit_minutes} 分钟），结束它（它启动的游戏 / 启动器不受影响）",
+                        warning=True,
+                    )
+                    await self._terminate_pretask_process()
+            except asyncio.CancelledError:
+                # 停止：进程由 _shutdown_runner 结束；输出交给后台读完，不在这里等。
+                pump.detach(display_name)
+                _keep_pretask_drain(reader)
+                raise
             finally:
                 if process.returncode is not None and self.pretask_process is process:
                     self.pretask_process = None
 
-            detail = redact_secret_text(
-                _decode_subprocess_output(output).strip(), self._secret_log_variants()
-            )
-            if detail:
-                for line in detail.splitlines():
-                    self._append_log(f"[运行前设置] {line}")
+            try:
+                done, _ = await asyncio.wait(
+                    {reader}, timeout=_PRETASK_OUTPUT_DRAIN_SECONDS
+                )
+            except asyncio.CancelledError:
+                pump.detach(display_name)
+                _keep_pretask_drain(reader)
+                raise
+            if reader in done:
+                if not reader.cancelled() and reader.exception() is not None:
+                    logger.warning(
+                        f"读取运行前设置 {display_name} 的输出失败: {reader.exception()}"
+                    )
+            else:
+                # 还没换行的半行不在这里写出（可能是被拆开的密码前半段），留着和之后的
+                # 输出拼成整行、打码后写后端日志
+                held = pump.detach(display_name)
+                _keep_pretask_drain(reader)
+                self._append_log(
+                    f"运行前设置 {display_name} 已退出，但输出管道仍被它启动的程序"
+                    "（多半是游戏或启动器）占用，不再等待之后的输出"
+                    + (
+                        "；最后一行还没换行，输出完整后连同之后的输出写进后端日志"
+                        if held
+                        else ""
+                    )
+                )
+            detail = "\n".join(tail).strip()
+            if timed_out:
+                raise MaaFWPretaskError(
+                    f"运行前设置「{display_name}」超时（运行前设置合计超过单次运行时间限制 "
+                    f"{limit_minutes} 分钟仍未结束，已结束）"
+                )
             if process.returncode != 0:
                 self._append_log(
                     f"运行前设置 {display_name} 执行失败（退出码 {process.returncode}）",
                     warning=True,
                 )
-                raise MaaFWPretaskError(
-                    f"运行前设置「{display_name}」失败：{_pretask_failure_reason(detail)}"
+                # 半行还留在缓冲里时，tail 的最后一行是更早的输出（可能是「成功」那一行），
+                # 不拿它冒充失败原因；半行本身也不写（可能是密码前半段）
+                reason = (
+                    "最后一行输出还没换行，完整内容稍后写进后端日志"
+                    if held
+                    else _pretask_failure_reason(detail)
                 )
+                raise MaaFWPretaskError(f"运行前设置「{display_name}」失败：{reason}")
             self._append_log(f"运行前设置完成: {display_name}")
 
     async def _terminate_pretask_process(self) -> None:
-        process = self.pretask_process
-        self.pretask_process = None
-        if process is None or process.returncode is not None:
-            return
-
-        try:
-            process.terminate()
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
-        except ProcessLookupError:
-            return
-        except Exception as exc:
-            logger.warning(f"MaaFW 运行前设置进程清理失败: {exc}")
+        # 清理放进独立任务、用 shield 等：超时分支正在清理时用户点了停止（调用方被取消），
+        # 清理照样做完；_shutdown_runner 随后进来会等同一个清理任务，而不是看到
+        # pretask_process 已清空就直接返回，留下没结束的 pretask 或脚本子进程。
+        cleanup = self.pretask_cleanup
+        if cleanup is None or cleanup.done():
+            process = self.pretask_process
+            self.pretask_process = None
+            if process is None or process.returncode is not None:
+                return
+            self._stopping_pretask_process = process
+            cleanup = asyncio.create_task(
+                _kill_pretask_process(process, self._append_log)
+            )
+            self.pretask_cleanup = cleanup
+            # 进程核对可能仍在 to_thread() 中。统一取消仅可打断等待，
+            # 不能取消真正负责清理的任务，否则后续释放预约永远等不到。
+            scope = current_process_scope.get()
+            if scope is not None:
+                scope.retain_worker(cleanup)
+        await asyncio.shield(cleanup)
 
     async def _terminate_runner_process(self) -> None:
         process = self.runner_process
@@ -2630,7 +3119,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             return True
         try:
             # 失败原因（含超时）记 warning 进 app.log：#708 设成静默的理由「插件清理属
-            # 预期路径」已经不成立（没有插件这一层了）。用户日志不写：重试路径下一轮
+            # 预期路径」已经不成立（没有插件这一层了）。账号日志不写：重试路径下一轮
             # MAS 会自己重开模拟器，「请手动关闭」会误导。
             return await close_emulator(self)
         finally:
@@ -2660,7 +3149,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         game_path = self._resolve_game_launch_path()
         if game_path is None or not await asyncio.to_thread(game_path.is_file):
             raise RuntimeError(
-                "当前 MaaFW controller 需要由 MAS 启动游戏，请在脚本管理页选择实际游戏 exe"
+                "当前 MaaFW controller 需要由 MAS 启动游戏，请在托管管理页选择实际游戏 exe"
             )
 
         if self.interface_model is not None and self.run_plan is not None:
@@ -2683,7 +3172,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
 
         if await asyncio.to_thread(_is_process_path_running, game_path):
             # 走 _append_log（它同样写 app.log）：直接改 script_info.log 会整块替换日志
-            # 窗口，这一行也不进用户日志与 history，下一条日志一来就没了。
+            # 窗口，这一行也不进账号日志与 history，下一条日志一来就没了。
             self._append_log(
                 f"检测到游戏进程已在运行，跳过由 MAS 重复启动游戏: {game_path.name}"
             )
@@ -2890,7 +3379,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         沿用 ``Game.WaitTime``，用户只需要理解一个「启动等待时间」：桌面游戏等窗口出现
         用的就是它，等画面稳定再用一次同样的上限；模拟器上从 MAS 随模拟器把游戏拉到
         前台起算。起算时刻（``game_started_at``）之后已经过去的部分（窗口前置、ADB 路径
-        解析、运行池租约、job 落盘）先扣掉；剩下的交给 worker 在初始化完成后补足，
+        解析、运行池租约、准备 job）先扣掉；剩下的交给 worker 在初始化完成后补足，
         这样 MaaFW 加载资源、连 controller、起 agent 的几秒到十几秒也算在等待里。
         worker 看到画面稳定会提前放行，这个时刻只是上限。游戏早就在跑时剩余为负，
         直接不等。
@@ -2929,6 +3418,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             await self.game_process_manager.search_process(
                 ProcessInfo(exe=str(game_path.resolve())),
                 WINDOW_SEARCH_TIMEOUT_SECONDS,
+                owned=self.opened_game,
             )
         except Exception as exc:
             logger.warning(f"MaaFW 定位游戏进程窗口失败: {exc}")
@@ -2943,6 +3433,98 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             await asyncio.sleep(0.5)
 
         self._append_log("游戏窗口前置失败，将继续启动 MaaFW 任务")
+
+    def _attempt_limit(self) -> int:
+        """本账号这次运行最多跑几次：``Run.RunTimesLimit``，加上清理残留后额外的重跑。"""
+
+        return int(self.script_config.Run.RunTimesLimit or 0) + self._extra_attempts
+
+    async def _recover_resource_failure(self, kind: str) -> tuple[str, str] | None:
+        """资源包加载失败之后：视图刚换了载荷（清掉了旧版本残留，或经组同步换上了同组兄弟已
+        清理过的那份）就返回下一次的（开头那行, 称呼），该立刻再跑一次；其余情况写一行停止
+        原因、返回 None（不重试）。
+
+        只有 MaaFramework 拒收资源包（``load_failed``）才核对：资源目录不在（``missing``）不是
+        多了文件。每次运行只核对一次；开发者模式（跟随来源目录）以来源为准、不更新，不核对。
+        """
+
+        if kind != "load_failed" or self._release_check_done:
+            self._append_log(_RESOURCE_FAILURE_STOP_MESSAGE, warning=True)
+            return None
+        self._release_check_done = True
+        from .embedded_project import follow_source_enabled, shell_hint_from_report
+
+        if follow_source_enabled(self.script_config):
+            self._append_log(
+                "开发者模式（跟随来源目录）以来源目录为准，不与官方发行包核对；"
+                + _RESOURCE_FAILURE_STOP_MESSAGE,
+                warning=True,
+            )
+            return None
+
+        import httpx
+
+        from .update_credentials import resolve_update_credentials
+        from .view_release_check import (
+            check_view_release,
+            describe_outcome,
+            release_group_members,
+        )
+
+        script_id = str(self.script_info.script_id)
+        proxy_url = resolve_update_proxy_url(self.script_config)
+        try:
+            proxy = httpx.Proxy(proxy_url) if proxy_url else None
+        except Exception:  # noqa: BLE001 - 代理填错按直连，地址不进日志
+            proxy = None
+        stop = threading.Event()
+        task = asyncio.create_task(
+            check_view_release(
+                script_id,
+                channel=resolve_update_credentials(self.script_config).channel,
+                members=lambda: release_group_members(script_id),
+                send_log=self._append_log,
+                proxy=proxy,
+                shell_hint=shell_hint_from_report(self.script_config),
+                script_name=str(self.script_info.name or ""),
+                cancel_event=stop,
+            )
+        )
+        # 核对 / 清理 / 切视图都在工作线程里改载荷与视图：用户这时点停止，得等它收尾再放预约
+        # （_release_project_path 会等这个任务），否则编辑页的导入、手动更新能同时动同一棵视图。
+        self._release_check_task = task
+        try:
+            outcome = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        self._append_log(describe_outcome(outcome), warning=not outcome.switched)
+        cleaned = outcome.status in {"cleaned", "repointed"}
+        if outcome.switched and outcome.version_changed:
+            # 等锁那几秒里组被推到了新版本、视图跟着换了：本次的 interface 与运行计划是按旧
+            # 版本建的，不能拿来跑新版本。停下，下次运行前按新版本重做检查。
+            self._append_log(
+                f"本托管已换到 {outcome.version or '新版本'}，这一轮不再重新运行，"
+                "下次运行会按新版本重新准备",
+                warning=True,
+            )
+            return None
+        if outcome.switched:
+            # 视图换了载荷就重跑，不看 status：同组兄弟已清理过、本托管经组同步换过来时，
+            # 核对的是换来的那份（status 是 verified / clean），旧视图里的残留照样没了。
+            self._append_log(
+                "已换上清理后的版本，立即重新运行（不重启游戏/模拟器）"
+                if cleaned
+                else "立即用换上的版本重新运行（不重启游戏/模拟器）"
+            )
+            return _RERUN_AFTER_CLEANUP if cleaned else _RERUN_AFTER_SWITCH
+        if cleaned:
+            self._append_log(
+                "清理后的版本已准备好，但本托管这次没能切换过去，下次运行前自动切换",
+                warning=True,
+            )
+        self._append_log(_RESOURCE_FAILURE_STOP_MESSAGE, warning=True)
+        return None
 
     async def _reset_client_for_retry(self, attempt: int) -> tuple[bool, bool]:
         """重试前关掉 MAS 自己起的客户端，返回（是否全部关成, 是否已不在）。
@@ -2967,16 +3549,24 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         该关的有一个没关成就是 False，下一轮日志开头不写「已重启」。
         """
 
-        if attempt >= self.script_config.Run.RunTimesLimit:
+        if attempt >= self._attempt_limit():
             return False
         if not self.opened_game and not self.opened_emulator:
             return False
+        # 只在真正要重启 MAS 自己启动的客户端时撤销预下载资格。
+        # 等待 FluxDown/HTTPX 确认停止后才关闭游戏或模拟器；AttachOnly、
+        # 最后一次尝试和不重登的资源换载荷路径不需要重置成功计时。
+        from app.core.script_update_queue import report_script_task_retrying
+
+        await report_script_task_retrying()
         self._append_log("本轮失败，关闭由 MAS 启动的游戏/模拟器，下一轮重新启动")
         emulator_closed = await self._close_emulator()
         game_closed = await self._close_game()
+        # 客户端被重启了：登录会话可能变化（也可能回到别的账号），下一轮必须重新验证登录。
+        self._login_checked = False
         return emulator_closed and game_closed
 
-    def _start_attempt_log(self) -> None:
+    async def _start_attempt_log(self) -> None:
         """重试前另起一份日志记录，与 MAA 等专项一样每次尝试单独成段。
 
         界面日志从这一次重新显示；history 里的 ``.log`` / ``.json``、``.worker.log``、
@@ -2987,9 +3577,75 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         start_time = datetime.now().astimezone()
         self.cur_user_log_started_at = start_time
         self.cur_user_log = LogRecord()
-        self.cur_user_item.add_log_record(start_time, self.cur_user_log)
-        # 这份日志从零开始，行号也要回到 1，否则会接着上一个用户的行号往下数
-        self.script_info.log_first_line = 1
+        self.cur_user_log = await self.cur_user_item.add_log_record(
+            start_time, self.cur_user_log
+        )
+        # 这份日志从零开始，行号也要回到 1，否则会接着上一个账号的行号往下数
+
+    def _run_record_call(self, action: Callable[[], Any]) -> Any:
+        """运行记录是旁路：记录这一侧出了错只记后端日志、返回 None，不影响运行与收尾。"""
+
+        try:
+            return action()
+        except Exception as exc:  # noqa: BLE001 - 旁路不能拖垮运行
+            logger.opt(exception=True).warning(
+                f"MaaFW 运行记录出错（不影响运行）: {exc}"
+            )
+            return None
+
+    def _begin_run_record_attempt(self, attempt: int) -> None:
+        """这次尝试的结构化记录：与本次尝试的日志（history 记录）同一个键。"""
+
+        def begin() -> None:
+            plan = self.run_plan
+            self._run_record.begin_attempt(
+                id(self.cur_user_log),
+                attempt=attempt,
+                title=self._attempt_title or f"第 {attempt} 次尝试",
+                planned=(
+                    [(task.name, _task_display_name(task)) for task in plan.tasks]
+                    if plan is not None
+                    else []
+                ),
+                retry_skipped=(
+                    len(_retry_skipped_tasks(plan)) if plan is not None else 0
+                ),
+            )
+
+        self._run_record_call(begin)
+
+    def _run_record_statistic(self, key: int) -> HistorySnapshotStatistic | None:
+        """某次尝试的运行记录，包成 history 的 snapshot 统计；没有记录返回 None。"""
+
+        value = self._run_record.history_value(key)
+        return HistorySnapshotStatistic(value=value) if value is not None else None
+
+    def _on_run_record_event(self, data: Any) -> None:
+        """将 worker 推来的阶段、任务起止事件归入本次尝试的专项记录。"""
+
+        self._run_record_call(lambda: self._run_record.apply(data))
+        record = self._run_record.current
+        if record is not None and any(
+            task.outcome == "succeeded" for task in record.tasks
+        ):
+            from app.core.script_update_queue import report_script_task_completed
+
+            report_script_task_completed()
+
+    def run_incident_notice(self) -> str:
+        """本次运行里被原地打转检测或单任务时限停下的任务：进用户与脚本两份报告。
+
+        只在最后没成功时列出（各次尝试的都列）；后面的重试成功了就不写，免得一份
+        「全部完成」的报告里还挂着前面尝试的问题。"""
+
+        if self.run_complete:
+            return ""
+        return (
+            self._run_record_call(
+                lambda: format_incident_lines(self._run_record.incidents())
+            )
+            or ""
+        )
 
     async def _finish_on_signal(self, attempt: int, result: MaaFWRunResult) -> None:
         """worker 回报了信号节点命中：记账、写日志状态。
@@ -3005,7 +3661,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         # runner 那行「游戏停服维护中，本轮剩余任务已跳过: <任务>」已进任务日志，
         # 这里只记后端日志，不在界面上再复述一遍。
         logger.warning(
-            f"MaaFW 用户 {self.cur_user_item.name} 命中项目信号 {signal}"
+            f"MaaFW 账号 {self.cur_user_item.name} 命中项目信号 {signal}"
             f"（节点 {result.signalNode}）：{message}"
         )
         # 证据图只认命中那个任务、kind 是信号那种的：前面任务普通失败的 failed 图不算。
@@ -3027,9 +3683,16 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             for shot in result.failureScreenshots
             if shot is not evidence
         ]
-        self._record_attempt(attempt, labels, message, screenshots=report_shots)
+        self._record_attempt(
+            attempt,
+            labels,
+            message,
+            screenshots=report_shots,
+            category=CATEGORY_SIGNAL,
+            signal=signal,
+        )
         if self.cur_user_log is not None:
-            self.cur_user_log.status = message
+            await self.cur_user_log.set_state(status=message)
 
         project_name = ""
         if self.interface_model is not None:
@@ -3063,7 +3726,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         return self.maintenance_skipped or self.run_signal == SERVER_MAINTENANCE
 
     def _signal_user_message(self) -> str | None:
-        """本用户因信号没跑成时给人看的原因；没有信号返回 None。"""
+        """本账号因信号没跑成时给人看的原因；没有信号返回 None。"""
 
         if self.maintenance_skipped:
             return MAINTENANCE_SKIP_MESSAGE
@@ -3115,6 +3778,73 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
     async def _release_project_path(self) -> None:
         if self.project_lock_key is None:
             return
+        scope = current_process_scope.get()
+        if scope is not None and scope.requested:
+            # #1871 的新收尾确认可能早于统一进程清理结束，不能此时
+            # 放开预约；后面的强杀若失败，还可能有旧 pretask 在写目录。
+            key, self.project_lock_key = self.project_lock_key, None
+            pending = self._release_check_task
+            cleanup = self.pretask_cleanup
+            process = self._stopping_pretask_process
+
+            async def release_after_confirmed_stop() -> None:
+                await scope.finished.wait()
+                if scope.cleanup_failed:
+                    logger.error("MaaFW 任务进程未确认停止，保留项目占用，拒绝并发修改")
+                    return
+                if cleanup is not None:
+                    try:
+                        await asyncio.shield(cleanup)
+                    except Exception as error:
+                        logger.warning(f"MaaFW 运行前设置清理未确认，保留占用: {error}")
+                        return
+                if process is not None:
+                    # pretask 的 stdout 可能由游戏继承，不能用 process.wait()
+                    # 等其管道 EOF；只检查真正的进程退出状态。
+                    await observe_process_exit(process)
+                if pending is not None:
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        # 核对通过停止令牌退出也算完成；它由 scope 保留，
+                        # 不会在文件操作尚未结束时被统一取消。
+                        # 若只是当前释放任务被取消，核对仍在运行，则继续保留预约。
+                        if not pending.cancelled():
+                            raise
+                    except Exception as error:
+                        logger.warning(f"MaaFW 项目核对未确认，保留占用: {error}")
+                        return
+                release_project_path_sync(key)
+
+            worker = asyncio.create_task(
+                release_after_confirmed_stop(),
+                name="maafw-confirmed-project-release",
+                context=detached_process_context(),
+            )
+            scope.retain_worker(worker)
+            return
+
+        pending = self._release_check_task
+        if pending is not None and not pending.done():
+            # 资源加载失败后的核对 / 清理还在工作线程里改视图（用户停止时）：等它收尾，等不到就
+            # 把释放交给它的完成回调，预约不能先放。
+            with suppress(BaseException):
+                await asyncio.wait_for(
+                    asyncio.shield(pending),
+                    timeout=_RELEASE_CHECK_CANCEL_GRACE_SECONDS,
+                )
+            if not pending.done():
+                key = self.project_lock_key
+                self.project_lock_key = None
+
+                def _release_later(task: asyncio.Task[Any]) -> None:
+                    # 顺手取走异常，免得报「never retrieved」（同 manager 的 _release_after_work）
+                    if not task.cancelled():
+                        task.exception()
+                    release_project_path_sync(key)
+
+                pending.add_done_callback(_release_later)
+                return
         await release_project_path(self.project_lock_key)
         self.project_lock_key = None
 
@@ -3138,7 +3868,7 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             hold.release()
 
     async def _freeze_notification_images(self) -> None:
-        """归档会移动临时文件，通知及跨用户报告先持有自己的图片内容。"""
+        """归档会移动临时文件，通知及跨账号报告先持有自己的图片内容。"""
         self._notification_screenshots = []
         for label, path in self._collect_failure_screenshots()[
             -NOTIFY_SCREENSHOT_LIMIT:
@@ -3163,6 +3893,15 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         except Exception as error:
             self._append_log(f"冻结通知截图失败：{error}", warning=True)
             logger.opt(exception=True).warning(f"冻结通知截图失败：{error}")
+        # 用户停止 / 崩溃时最后一次尝试没走到 _record_attempt：按停止或宿主异常收尾
+        self._run_record_call(
+            lambda: self._run_record.finish_attempt(
+                outcome="stopped" if self.stopped_manually else "failed",
+                category=CATEGORY_USER_STOPPED
+                if self.stopped_manually
+                else CATEGORY_HOST_ERROR,
+            )
+        )
         records = []
         items = list(self.cur_user_item.iter_history_logs())
         for timestamp, log_item in items:
@@ -3183,39 +3922,20 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 message=log_item.status,
                 logs="".join(log_item.content),
             )
+            run_record = self._run_record_call(
+                lambda: self._run_record_statistic(id(log_item))
+            )
+            if run_record is not None:
+                record.data[RUN_RECORD_HISTORY_KEY] = run_record
             record.attachments.extend(self._history_attachments.get(id(log_item), []))
             records.append(record)
         if records:
-            try:
-                attachments = await self.task_info.collect_user_history_attachments(
-                    self.script_info, self.cur_user_item
-                )
-                records[-1].attachments.extend(attachments)
-            except Exception as error:
-                self._append_log(f"收集用户历史附件失败：{error}", warning=True)
-            try:
-                for record in records:
-                    try:
-                        await history_store.record(record)
-                    except Exception as error:
-                        self._append_log(f"保存历史失败：{error}", warning=True)
-                        try:
-                            await Publisher.send(
-                                id=self.task_info.task_id,
-                                type=protocol.TASK_NOTICE,
-                                data=WSTaskNoticeData(
-                                    level="warning",
-                                    message=f"历史记录保存失败：{error}",
-                                ),
-                            )
-                        except Exception:
-                            logger.opt(exception=True).warning(
-                                "发送历史保存失败提示时出现异常"
-                            )
-            finally:
-                await self.task_info.discard_user_history_capture(
-                    self.script_info, self.cur_user_item
-                )
+            await self.history.save_user_history(
+                records,
+                script=self.script_info,
+                user=self.cur_user_item,
+                log_warning=partial(self._append_log, warning=True),
+            )
 
     def _record_attempt(
         self,
@@ -3224,8 +3944,18 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         failure: str | None,
         *,
         screenshots: list[tuple[str, Path]] | None = None,
+        category: str | None = None,
+        signal: str | None = None,
+        user_message: str | None = None,
+        failed_task: str | None = None,
     ) -> None:
-        """记下本次尝试的结果，供统计通知的「任务详情」与失败截图用。"""
+        """记下本次尝试的结果，供统计通知的「任务详情」与失败截图用。
+
+        ``category`` / ``signal`` 进结构化运行记录；没给类别的失败由记录按任务结局补
+        （任务都没开始是初始化失败，否则取第一个计入失败的任务的类别）。
+        ``user_message`` / ``failed_task`` 是 worker 回报的人话摘要与失败任务名，推送里的
+        失败原因只从它们和失败类别来（``failure`` 是日志里那句，可能带节点链等排障细节）。
+        """
 
         if self.cur_user_log_started_at is not None:
             self._history_statuses[id(self.cur_user_log)] = (
@@ -3235,20 +3965,38 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 if self.run_signal == SERVER_MAINTENANCE
                 else "error"
             )
+        self._run_record_call(
+            lambda: self._run_record.finish_attempt(
+                outcome=(
+                    "success"
+                    if failure is None
+                    else "skipped"
+                    if self.run_signal == SERVER_MAINTENANCE
+                    else "failed"
+                ),
+                category=category,
+                signal=signal,
+            )
+        )
         self._attempt_reports.append(
             {
                 "attempt": attempt,
+                "title": self._attempt_title or f"第 {attempt} 次尝试",
                 "time": datetime.now().strftime("%H:%M:%S"),
                 "completed": list(completed_labels),
                 "failure": failure,
                 "screenshots": list(screenshots or []),
+                # 对上这次尝试的运行记录（键同 _begin_run_record_attempt）
+                "record_key": id(self.cur_user_log),
+                "user_message": user_message,
+                "failed_task": failed_task,
             }
         )
 
     def _collect_failure_screenshots(self) -> list[tuple[str, Path]]:
-        """本用户要随通知发出去的失败截图（标签, 路径），按时间顺序。
+        """本账号要随通知发出去的失败截图（标签, 路径），按时间顺序。
 
-        最终成功的运行不带图：任务详情那边成功时也只留合并后的完成清单，
+        最终成功的运行不带图：任务详情那边成功时也不提前面尝试的失败，
         早先尝试的失败画面对已经跑通的一轮没有意义。张数上限由消费方裁。
         """
 
@@ -3257,11 +4005,11 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         shots: list[tuple[str, Path]] = []
         for report in self._attempt_reports:
             for label, path in report.get("screenshots", ()):
-                shots.append((f"第 {report['attempt']} 次尝试 · {label}", path))
+                shots.append((f"{report['title']} · {label}", path))
         return shots
 
     def report_screenshots(self) -> list[tuple[str, bytes]]:
-        """给脚本级「代理结果」报告用的失败截图，标签带上用户名以区分多用户。"""
+        """给托管级「代理结果」报告用的失败截图，标签带上账号名称以区分多账号。"""
 
         return [
             (f"{self.cur_user_item.name} · {label}", path)
@@ -3269,17 +4017,98 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         ]
 
     def _build_task_details(self) -> str:
-        """汇总各次尝试的任务详情。
+        """账号级统计报告的任务详情：最后一次尝试的逐任务时间线（见 ``run_report``）。
 
-        与 M9A 专项同形（多次尝试分块列出、最终成功时并集去重），但数据来源
-        不同：M9A 只能用 ``M9ALogAnalyzer`` 正则解析日志文本，MaaFW 手里本来
-        就有 ``completedTasks`` 与失败摘要，直接用结构化结果，不必反解日志。
-        队列里有失效任务时末尾再附一行。
+        最后没成功时另起一段列各次尝试里的原地打转 / 单任务超时（每类一行），队列里有
+        失效任务时末尾再附一行。整次运行一个任务都没开始时没有时间线，原因在运行结果那行。
         """
 
-        details = self._build_attempt_details()
+        details = self._run_record_call(self._task_timeline)
+        if details is None:
+            details = self._completed_tasks_fallback()
+        incidents = self.run_incident_notice()
         missing = self.missing_task_notice()
-        return "\n\n".join(part for part in (details, missing) if part)
+        return "\n\n".join(part for part in (details, incidents, missing) if part)
+
+    def _attempt_outcomes(self) -> list[MaaFWAttemptReport]:
+        """各次尝试的运行记录，配上 worker 回报的人话摘要与失败任务名。"""
+
+        reports = {report.get("record_key"): report for report in self._attempt_reports}
+        outcomes = []
+        for key, record in self._run_record.attempt_items():
+            report = reports.get(key) or {}
+            outcomes.append(
+                MaaFWAttemptReport(
+                    record=record,
+                    user_message=report.get("user_message"),
+                    failed_task=report.get("failed_task"),
+                )
+            )
+        return outcomes
+
+    def _task_timeline(self) -> str | None:
+        """逐任务时间线；没有运行记录返回 None（由调用方退回完成清单）。"""
+
+        outcomes = self._attempt_outcomes()
+        if not outcomes:
+            return None
+        return format_timeline(outcomes)
+
+    def _completed_tasks_fallback(self) -> str:
+        """运行记录出错、没有可用记录时的退路：只列完成了哪些任务，不带失败原文。"""
+
+        reports = getattr(self, "_attempt_reports", None) or []
+        if not reports:
+            return ""
+        if getattr(self, "run_complete", False):
+            merged: list[str] = []
+            for report in reports:
+                for label in report["completed"]:
+                    if label not in merged:
+                        merged.append(label)
+        else:
+            merged = list(reports[-1]["completed"])
+        return "已完成: " + ("、".join(merged) if merged else "无")
+
+    def _report_result(self, *, short: bool = False) -> str:
+        """本账号这次的结果，账号级统计报告与托管级「代理结果」同一口径。
+
+        成功只说完成；失败说失败在哪些任务、为什么（只用人话，见 ``run_report``）；
+        信号与运行前检查跳过沿用原来那句话。``short``：托管级每个账号一行用的简短说法。
+        """
+
+        if self.run_complete:
+            if self.missing_task_names:
+                return MISSING_TASK_USER_RESULT
+            return "全部完成" if short else "代理任务全部完成"
+        signal_message = self._signal_user_message()
+        if signal_message is not None:
+            return signal_message
+        if self.check_result != "Pass":
+            return (
+                self.cur_user_log.status
+                if self.cur_user_log is not None
+                else self.check_result
+            )
+        summary = self._run_record_call(
+            lambda: failure_summary(self._attempt_outcomes())
+        )
+        if summary:
+            return summary
+        crash = getattr(self, "_crash_message", None)
+        if crash is not None:
+            # 还没进第一次尝试就崩了：没有运行记录，按崩溃原因说一句
+            reason = human_reason(crash) or CATEGORY_REASONS[CATEGORY_HOST_ERROR]
+            return f"MaaFW 运行失败：{reason}"
+        return "代理任务未完成"
+
+    def proxy_report_line(self) -> str | None:
+        """托管级「代理结果」里本账号的那一行；运行前检查没过、也没记日志的返回 None，
+        由管理器沿用通用的账号结果。"""
+
+        if self.check_result != "Pass" and self.cur_user_log is None:
+            return None
+        return self._report_result(short=True)
 
     def missing_task_notice(self) -> str:
         """队列里 interface 已没有的任务（多半是项目更新改了 name）：进用户与脚本两份报告。"""
@@ -3288,48 +4117,13 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             return ""
         return f"{MISSING_TASK_NOTICE_PREFIX}: " + "、".join(self.missing_task_names)
 
-    def _build_attempt_details(self) -> str:
-        if not self._attempt_reports:
-            return ""
-
-        def block(report: dict[str, Any]) -> str:
-            lines = []
-            if report["completed"]:
-                lines.append("已完成: " + "、".join(report["completed"]))
-            else:
-                lines.append("已完成: 无")
-            if report["failure"]:
-                lines.append("未完成: " + report["failure"])
-            return "\n".join(lines)
-
-        if len(self._attempt_reports) == 1:
-            return block(self._attempt_reports[0])
-
-        if self.run_complete:
-            # 多次尝试最终成功时，逐次罗列意义不大，合并成一份去重清单。
-            merged: list[str] = []
-            for report in self._attempt_reports:
-                for label in report["completed"]:
-                    if label not in merged:
-                        merged.append(label)
-            return "已完成: " + ("、".join(merged) if merged else "无")
-
-        blocks = []
-        for report in self._attempt_reports:
-            blocks.append(
-                f"第 {report['attempt']} 次尝试（{report['time']}）"
-                + "\n"
-                + block(report)
-            )
-        return ("\n\n").join(blocks)
-
     async def _push_user_statistics(self) -> None:
-        """按通知设置推送用户级统计信息。
+        """按通知设置推送账号级统计信息。
 
         与 M9A 专项同形（``M9A/AutoProxy.py`` 的「统计信息」分支）：合并本轮各次
-        尝试的统计文件，补上用户名 / 起止时间 / 结果，再发往全局与该用户自己的
+        尝试的统计文件，补上账号名称 / 起止时间 / 结果，再发往全局与该账号自己的
         渠道。``MaaFWUserConfig`` 的 Notify 组一直都在、编辑页也能配，但在此之前
-        没有任何代码往它发——脚本级「代理结果」是唯一会发出去的报告。
+        没有任何代码往它发——托管级「代理结果」是唯一会发出去的报告。
 
         放在状态落定之后：``user_result`` 要读最终的 ``run_complete``。
         """
@@ -3349,20 +4143,9 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 image_id_prefix="maafw",
             )
             statistics["screenshots"] = screenshot_entries(images)
-            signal_message = self._signal_user_message()
-            # 有失效任务时照常算完成（次数、状态不动），但不能说成「全部完成」
-            if self.run_complete and self.missing_task_names:
-                statistics["user_result"] = MISSING_TASK_USER_RESULT
-            elif self.run_complete:
-                statistics["user_result"] = "代理任务全部完成"
-            elif signal_message is not None:
-                statistics["user_result"] = signal_message
-            else:
-                statistics["user_result"] = (
-                    self.cur_user_log.status
-                    if self.cur_user_log is not None
-                    else "代理任务未完成"
-                )
+            # 有失效任务时照常算完成（次数、状态不动），但不能说成「全部完成」；
+            # 失败时不再用日志状态那句（里面可能有节点链、框架事件）
+            statistics["user_result"] = self._report_result()
             if self.run_complete and self.missing_task_names:
                 mark = "!"
             elif self.run_complete:
@@ -3371,8 +4154,8 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
                 mark = MAINTENANCE_LAST_STATUS
             else:
                 mark = "X"
-            await self.task_info.notifications.push_statistics_report(
-                payload=build_statistics_payload(
+            await Notify.push_statistics_report(
+                payload=_format_maafw.build_statistics_payload(
                     title=f"{datetime.now().strftime('%m-%d')} |{mark}|  {self.cur_user_item.name} 的自动代理统计报告",
                     message=statistics,
                     images=[image for _, image in images],
@@ -3396,20 +4179,20 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
         try:
             if self.missing_task_names:
                 names = "、".join(self.missing_task_names)
-                await self.task_info.local_notifier.send_notice(
+                await Notify.send_notice(
                     LocalNotice(
                         title="MaaFW 自动代理任务完成，但有失效任务",
-                        message=f"用户 {self.cur_user_item.name} 的队列里有 interface 内已没有的任务，"
+                        message=f"账号 {self.cur_user_item.name} 的队列里有 interface 内已没有的任务，"
                         f"已跳过：{names}",
                         ticker=f"{self.cur_user_item.name} 有失效任务：{names}",
                         duration_seconds=3,
                     )
                 )
                 return
-            await self.task_info.local_notifier.send_notice(
+            await Notify.send_notice(
                 LocalNotice(
                     title="MaaFW 自动代理任务完成",
-                    message=f"已完成用户 {self.cur_user_item.name} 的 MaaFW 自动代理任务",
+                    message=f"已完成账号 {self.cur_user_item.name} 的 MaaFW 自动代理任务",
                     ticker=f"已完成 {self.cur_user_item.name} 的 MaaFW 自动代理任务",
                     duration_seconds=3,
                 )
@@ -3418,36 +4201,40 @@ class MaaFWPluginAutoProxyTask(TaskExecuteBase):
             logger.warning(f"MaaFW 插件用户通知发送失败: {exc}")
 
     def _append_log(self, message: str, *, warning: bool = False) -> None:
-        # 失败类的用户日志按 WARNING 进 app.log，事后按级别筛得出来
+        # 失败类的账号日志按 WARNING 进 app.log，事后按级别筛得出来
         (logger.warning if warning else logger.info)(message)
         if self.cur_user_log is None:
             self._pending_user_log.append(_format_user_log_line(message))
             return
-        content = self.cur_user_log.content
-        content.append(_format_user_log_line(message))
-        kept = content[-80:]
-        self.script_info.log = "".join(kept)
-        # 滑出窗口的行仍然占着行号：界面据此从 81 接着往下数，而不是每轮都把
-        # 最后 80 条重新编号成 1-80。
-        dropped_lines = sum(chunk.count("\n") for chunk in content[:-80])
-        self.script_info.log_first_line = dropped_lines + 1
+        record = self.cur_user_log
+
+        async def publish():
+            await record.append_content(_format_user_log_line(message))
+            content = record.content
+            await self.script_info.set_log("".join(content))
+
+        self.callbacks.submit(publish())
 
 
-def _maafw_runner_jobs_dir() -> Path:
-    """MaaFW 任务 job 文件的落盘目录。
+def _sweep_legacy_runner_jobs() -> None:
+    """清掉升级前的版本留下的 job 文件（现在 job 经 worker 的 stdin 传，不再落盘）。
 
-    落在受保护的 ``data/`` 下，避免与 AUTO-MAS-Runtime 监督器接管的
-    ``runtime/`` 撞名；首次访问时把用户机器上已有的旧
-    ``runtime/maafw_runner_jobs`` 整体迁移过来。
+    旧版本把 job 写在 ``data/maafw_runner_jobs``（更早是 ``runtime/maafw_runner_jobs``，
+    首次访问时整体迁过来再清）。目录本身不再新建。
     """
 
-    new_dir = Path.cwd() / "data" / "maafw_runner_jobs"
-    migrate_legacy_dir(Path.cwd() / "runtime" / "maafw_runner_jobs", new_dir)
-    _sweep_stale_runner_jobs(new_dir)
-    return new_dir
+    jobs_dir = Path.cwd() / "data" / "maafw_runner_jobs"
+    _utils_io.migrate_legacy_dir(Path.cwd() / "runtime" / "maafw_runner_jobs", jobs_dir)
+    _sweep_stale_runner_jobs(jobs_dir)
 
 
-# worker 读完 job 就删，正常情况下 job 文件只在盘上待几秒；超过这么久还在的，
+def _maafw_agent_constraints_dir() -> Path:
+    """agent 运行期 pip 约束文件的目录（一个项目一份 ``maafw_agent_<路径哈希>.txt``，由 worker 写）。"""
+
+    return Path.cwd() / "data" / "maafw_agent_constraints"
+
+
+# 旧版本的 worker 读完 job 就删，正常情况下 job 文件只在盘上待几秒；超过这么久还在的，
 # 是宿主与 worker 一起被硬杀（断电、蓝屏、结束进程树）留下的。
 _STALE_RUNNER_JOB_SECONDS = 3600.0
 
@@ -3519,7 +4306,7 @@ def _resolve_win32_method(
     warn: Callable[[str], None] | None = None,
     combinable: bool = False,
 ) -> int:
-    """脚本级配置的数值优先，其次 interface 里写的名字，最后是默认方式。
+    """托管级配置的数值优先，其次 interface 里写的名字，最后是默认方式。
 
     名字不认识时退回默认方式并**告警**：以前是静默换成 DXGI_DesktopDup / Seize，
     项目要的后台截图 / 后台输入悄悄变成前台，用户只看到游戏被抢了鼠标。
@@ -3630,7 +4417,9 @@ def _snapshot_descendants(pid: int) -> list[tuple[int, float]]:
     return snapshot
 
 
-def _terminate_snapshot(snapshot: list[tuple[int, float]]) -> None:
+def _terminate_snapshot(
+    snapshot: list[tuple[int, float]], *, owner: str = "MaaFW worker"
+) -> None:
     """结束快照里仍然存活、且身份对得上的进程。
 
     worker 被强杀后它启动的 agent 会变成孤儿：MaaFW 的 AgentClient 用 IPC 起
@@ -3656,7 +4445,189 @@ def _terminate_snapshot(snapshot: list[tuple[int, float]]) -> None:
         with suppress(psutil.Error):
             process.kill()
     psutil.wait_procs(alive, timeout=2)
-    logger.info(f"已清理 MaaFW worker 残留的 {len(victims)} 个子进程")
+    logger.info(f"已清理 {owner} 残留的 {len(victims)} 个子进程")
+
+
+def _snapshot_pretask_script_descendants(pid: int) -> list[tuple[int, float, str]]:
+    """运行前设置进程下面、要随它一起结束的脚本解释器后代：``(pid, 创建时间, 进程名)``。
+
+    从 pretask 进程往下走，只认 ``_PRETASK_SCRIPT_HOST_NAMES`` 里的脚本解释器（python、cmd、
+    powershell……），并且只穿过它们继续往下：pretask 直接或经脚本间接起的游戏、启动器
+    不在名单里，它们自己再起的任何进程（哪怕也是 python）都不会走到。宁可少结束，
+    不误杀本应继续运行的游戏。
+    """
+
+    found: list[tuple[int, float, str]] = []
+    try:
+        pending = list(psutil.Process(pid).children())
+    except psutil.Error:
+        return []
+    while pending:
+        child = pending.pop()
+        try:
+            name = child.name()
+            if name.casefold() not in _PRETASK_SCRIPT_HOST_NAMES:
+                continue
+            found.append((child.pid, child.create_time(), name))
+            pending.extend(child.children())
+        except psutil.Error:
+            continue
+    return found
+
+
+async def _wait_pretask_exit(
+    process: asyncio.subprocess.Process, timeout: float
+) -> bool:
+    """等运行前设置进程退出，返回是否在 ``timeout`` 秒内退出。
+
+    只看退出码，不用 ``process.wait()``：asyncio 的 wait() 要等输出管道全部关闭才返回，
+    pretask 拉起的游戏 / 启动器继承了管道句柄时，它会一直等到游戏退出。
+    """
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(timeout, 0.0)
+    while process.returncode is None:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(_PRETASK_EXIT_POLL_SECONDS, remaining))
+    return True
+
+
+async def _kill_pretask_process(
+    process: asyncio.subprocess.Process, append_log: Callable[[str], None]
+) -> None:
+    """结束运行前设置进程本身，以及它下面一路都是脚本解释器的后代。"""
+
+    # 先记下要一起结束的脚本解释器后代（pretask 一死，按父子关系就查不到了）。只认
+    # 一路都是脚本解释器的那一支：游戏 / 启动器以及它们起的进程都不在其中。
+    scripts = await asyncio.to_thread(_snapshot_pretask_script_descendants, process.pid)
+    # 不用 process.wait()：它要等输出管道关闭才返回，继承了管道的游戏不退它就不返回。
+    try:
+        if process.returncode is None:
+            process.terminate()
+        if not await _wait_pretask_exit(process, 5):
+            process.kill()
+            if not await _wait_pretask_exit(process, 5):
+                logger.warning(
+                    f"MaaFW 运行前设置进程（pid {process.pid}）强制结束后 5 秒仍未退出"
+                )
+    except ProcessLookupError:
+        pass
+    except Exception as exc:
+        logger.warning(f"MaaFW 运行前设置进程清理失败: {exc}")
+
+    if scripts:
+        names = "、".join(f"{name}（pid {pid}）" for pid, _created, name in scripts)
+        append_log(
+            f"一并结束运行前设置启动的脚本进程：{names}；它启动的游戏 / 启动器不受影响"
+        )
+        await asyncio.to_thread(
+            _terminate_snapshot,
+            [(pid, created) for pid, created, _name in scripts],
+            owner="MaaFW 运行前设置",
+        )
+
+
+class _PretaskOutputPump:
+    """把运行前设置的输出按行交给 ``sink``（stdout 与 stderr 已合并）。
+
+    按块读、自己分帧：``readline()`` 遇到超过 64 KB 的一行会抛错。行尾与原来整段
+    ``splitlines()`` 同口径：``\\n``、单独的 ``\\r``（进度条原地刷新）、``\\r\\n`` 各算一次
+    换行；``\\r`` 一到就把这一段交出去（进度实时可见），紧跟着的 ``\\n``（哪怕在下一块里）
+    并进同一个换行。每行单独解码（与原来整段解码同一套编码顺序），先过 ``redact`` 打码
+    再交出去。空白行与原来整段 ``strip()`` 后逐行写的口径一致：开头和结尾的空白行不写，
+    夹在中间的照写。
+
+    **打码边界**：只有遇到行尾（或 EOF，此时剩下的就是完整的最后一行）的段落才算完整
+    片段，打码后交出；还没到行尾的部分一直留在缓冲里，不单独发布——密码可能正好被拆在
+    两次读之间，两段各自做整串替换都匹配不上，拼起来就是明文。进程退出后管道还被别的
+    程序占着时，``detach`` 只切换 sink：缓冲里的半行留着，和之后的输出拼成完整一行、
+    打码后改写后端日志，读到 EOF 为止。
+    """
+
+    def __init__(
+        self,
+        sink: Callable[[str], None],
+        *,
+        redact: Callable[[str], str] = lambda line: line,
+    ) -> None:
+        self._sink = sink
+        self._redact = redact
+        self._pending = b""
+        # 上一块以 \r 结尾、那一段已经交出：下一块开头的 \n 是同一个 \r\n，吞掉
+        self._after_cr = False
+        self._seen_text = False
+        self._blank_lines = 0
+
+    async def run(self, stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                break
+            self._feed(chunk)
+        # EOF：之后不会再有输出，剩下的就是完整的最后一行
+        pending, self._pending = self._pending, b""
+        if pending:
+            self._emit_line(pending)
+
+    def _feed(self, chunk: bytes) -> None:
+        if self._after_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        self._after_cr = False
+        # 缓冲里没有行尾（有就已经交出了），只需在新块里找
+        start = 0
+        for match in _PRETASK_LINE_END_RE.finditer(chunk):
+            self._emit_line(self._pending + chunk[start : match.start()])
+            self._pending = b""
+            start = match.end()
+        self._after_cr = start == len(chunk) and chunk.endswith(b"\r")
+        self._pending += chunk[start:]
+
+    def detach(self, display_name: str) -> bool:
+        """之后的输出改写后端日志；返回缓冲里是否有还没到行尾、留待拼接的半行。"""
+
+        def to_backend_log(line: str) -> None:
+            logger.info(f"[运行前设置 {display_name} 退出后的输出] {line}")
+
+        self._sink = to_backend_log
+        # 只剩空白或颜色 / 光标控制码的尾巴（很多命令行程序退出前补一个不带换行的复位码）
+        # 不算半行：它不含报错正文，失败原因照常从已写出的行里摘
+        visible = _PRETASK_TAIL_NOISE_RE.sub(
+            "", _decode_subprocess_output(self._pending)
+        )
+        return bool(visible.strip())
+
+    def _emit_line(self, raw: bytes) -> None:
+        text = _decode_subprocess_output(raw)
+        if not text.strip():
+            # 空白行先记数：后面还有内容才补写（夹在中间），到结尾都没有就不写
+            if self._seen_text:
+                self._blank_lines += 1
+            return
+        for _ in range(self._blank_lines):
+            self._sink("")
+        self._blank_lines = 0
+        self._seen_text = True
+        # 先对整段打码再去尾空白：密码可以以空白结尾，先去尾空白会把它截短而匹配不上
+        self._sink(self._redact(text).rstrip())
+
+
+def _keep_pretask_drain(reader: asyncio.Task[None]) -> None:
+    """让读管道的任务在后台读到 EOF（见 ``_PRETASK_BACKGROUND_DRAINS``）。"""
+
+    if reader.done():
+        return
+    _PRETASK_BACKGROUND_DRAINS.add(reader)
+
+    def finished(task: asyncio.Task[None]) -> None:
+        _PRETASK_BACKGROUND_DRAINS.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning(f"后台读取运行前设置输出失败: {task.exception()}")
+
+    reader.add_done_callback(finished)
 
 
 def _decode_subprocess_output(data: bytes) -> str:
@@ -3671,7 +4642,7 @@ def _decode_subprocess_output(data: bytes) -> str:
 
 
 def _clean_framework_output(message: str) -> str:
-    return _ANSI_ESCAPE_RE.sub("", str(message or ""))
+    return strip_ansi(message)
 
 
 _PRETASK_LOG_HEADER_RE = re.compile(
@@ -3787,6 +4758,14 @@ def _parse_worker_protocol_line(
         return None
     if not isinstance(event, dict):
         return None
+    return _redact_worker_event(event, secrets)
+
+
+def _redact_worker_event(
+    event: dict[str, Any], secrets: list[str] | tuple[str, ...]
+) -> dict[str, Any]:
+    """协议事件只打码给人读的文本（见 ``_parse_worker_protocol_line``）；事件通道与 stdout 同一口径。"""
+
     message = event.get("message")
     if isinstance(message, str):
         event["message"] = redact_secret_text(message, secrets)
@@ -3799,33 +4778,9 @@ def _parse_worker_protocol_line(
 
 
 def _should_forward_framework_log(message: str) -> bool:
-    if any(marker in message for marker in _RAW_FAILURE_UI_LOG_MARKERS):
-        return False
-    if message.startswith(_WORKER_LOG_ONLY_MARKERS):
-        return False
-    cleaned = _clean_framework_output(message).strip()
-    if _FRAMEWORK_COORDINATE_RE.search(cleaned):
-        return False
-    if any(marker in cleaned for marker in _VERBOSE_FRAMEWORK_LOG_MARKERS):
-        return False
-    # Native MaaFramework diagnostics are always retained in the per-run
-    # ``*.worker.log`` / ``*.maafw.log`` files.  They are intentionally not
-    # copied into the user facing script log: one failed override can otherwise
-    # emit the same parser backtrace once per task and hide the actionable summary.
-    if any(marker in cleaned for marker in _NATIVE_FRAMEWORK_LOG_MARKERS):
-        return False
-    if _NATIVE_FRAMEWORK_STATUS_RE.search(cleaned) and ".cpp" in cleaned:
-        return False
-    # Some MaaFramework/Agent diagnostics do not include a C++ source marker
-    # but embed an entire pipeline JSON document in one line.  Keep the full
-    # payload in the per-run ``*.maafw.log`` and leave the normal task page to
-    # the concise runner error that follows it.
-    if len(cleaned) > _FRAMEWORK_UI_LOG_MAX_CHARS and (
-        any(marker in cleaned for marker in _FRAMEWORK_DEBUG_PAYLOAD_MARKERS)
-        or cleaned.startswith(("{", "["))
-    ):
-        return False
-    return True
+    """stdout / stderr 上的原生诊断与不带 audience 的旧格式事件进不进界面（规则在 worker_protocol）。"""
+
+    return forwards_to_ui(message)
 
 
 def _remove_method(methods: int, method: int, fallback: int) -> int:
@@ -3905,7 +4860,7 @@ def _minutes_to_seconds(minutes: Any) -> int:
 def task_time_limits_from_config(config: Any) -> tuple[int, dict[str, int]]:
     """读 Run.TaskTimeLimit / Run.TaskTimeLimitOverrides 并换算成秒。
 
-    宿主在拉起 worker 之前算一次，随 job 文件下发：worker 是独立进程，读不到 Config，
+    宿主在拉起 worker 之前算一次，随 job 下发：worker 是独立进程，读不到 Config，
     核心包也只收秒数，不认宿主的配置键。
 
     Returns:
@@ -4052,9 +5007,13 @@ def _copy_native_debug_log_delta(
     return copied
 
 
-# worker 截图文件名是 ``[<前缀>.]<kind>-<HHMMSS>-<任务>.png``，信号证据图的 kind 见
-# core/runner/runner.py 的 SIGNAL_SCREENSHOT_KINDS。
-_SIGNAL_EVIDENCE_NAME_RE = re.compile(r"(?:^|\.)(?:maintenance|clientupdate)-\d{6}-")
+# worker 截图文件名是 ``[<前缀>.]<kind>-<HHMMSS>-<任务>.png``，信号证据图的 kind 与 worker
+# 共用 worker_protocol.SIGNAL_SCREENSHOT_KINDS。
+_SIGNAL_EVIDENCE_NAME_RE = re.compile(
+    r"(?:^|\.)(?:"
+    + "|".join(re.escape(kind) for kind in SIGNAL_SCREENSHOT_KINDS.values())
+    + r")-\d{6}-"
+)
 
 
 def _signal_evidence_shot(result: Any) -> Any | None:
@@ -4072,6 +5031,21 @@ def _is_unretryable_failure(message: str) -> bool:
     return any(marker in message for marker in _UNRETRYABLE_ENVIRONMENT_MARKERS)
 
 
+def _result_failure_category(result: MaaFWRunResult) -> str | None:
+    """worker 回报失败时尝试级的类别：只看结果里已有的字段与现有的环境级判定。
+
+    返回 None 时由运行记录按任务结局补（任务都没开始是初始化失败）。
+    """
+
+    if result.resourceFailure is not None:
+        return CATEGORY_RESOURCE_FAILURE
+    if result.timedOut:
+        return CATEGORY_RUN_TIMEOUT
+    if _is_unretryable_failure(result.errorMessage or ""):
+        return CATEGORY_ENVIRONMENT
+    return None
+
+
 _FAILURE_REASON_MAX_CHARS = 300
 
 
@@ -4080,7 +5054,7 @@ def _failure_reason_for_user(result: Any) -> str:
 
     runner 会把异常原文放进 ``errorMessage``，但它同时也用
     ``MaaFW 任务执行失败: {exc}`` 发一条日志——那条命中
-    ``_RAW_FAILURE_UI_LOG_MARKERS`` 会被当框架噪声过滤掉。若这里再不取，
+    ``worker_protocol._RAW_FAILURE_UI_LOG_MARKERS`` 会被当框架噪声过滤掉。若这里再不取，
     Python 侧异常（如缺模块）在任务页上就只剩「任务执行失败」四个字。
 
     框架自身的失败原文可能是整段原生 backtrace，因此只取首个非空行并截断；
@@ -4190,7 +5164,7 @@ def _format_run_overview_log(
 
 #: 任务报告里「失效任务」一行的前缀：队列里的任务 interface 已没有，本次跳过。
 MISSING_TASK_NOTICE_PREFIX = (
-    "失效任务（interface 内已无，已跳过，请到用户配置里重新添加）"
+    "失效任务（interface 内已无，已跳过，请到账号配置里重新添加）"
 )
 #: 其余任务都跑完、但队列里有失效任务时统计报告的结果：照常算完成，不说「全部完成」。
 MISSING_TASK_USER_RESULT = "代理任务完成，但有失效任务"
@@ -4217,10 +5191,31 @@ def _period_all_done_message(plan: MaaFWRunPlan) -> str:
         label = _PERIOD_DONE_LABELS.get(task.reason or "")
         if label and label not in periods:
             periods.append(label)
+    ordered = [label for label in ("今日", "本周", "本月") if label in periods]
+    # 运行日的说法只在跳过原因全是「不在运行日」（或再加周期已完成）时用；混了红灯、失效任务
+    # 等别的原因时，照改动前这种情况原本的提示说
+    reasons = [task.reason or "" for task in plan.skippedTasks]
+    off_day = any(reason.endswith(_OFF_DAY_REASON_SUFFIX) for reason in reasons)
+    only_off_day_or_period = all(
+        reason.endswith(_OFF_DAY_REASON_SUFFIX) or reason in _PERIOD_DONE_LABELS
+        for reason in reasons
+    )
+    if off_day and only_off_day_or_period and not ordered:
+        return "MaaFW 队列里的任务今天都不在运行日，跳过本次运行"
+    if off_day and only_off_day_or_period:
+        return (
+            f"MaaFW 队列里的任务今天不在运行日或已在{' / '.join(ordered)}完成，"
+            "跳过本次运行"
+        )
     if not periods:
         return "MaaFW 队列里的周期任务都已在本周期内完成，跳过本次运行"
-    ordered = [label for label in ("今日", "本周", "本月") if label in periods]
     return f"MaaFW 队列里的周期任务都已在{' / '.join(ordered)}完成，跳过本次运行"
+
+
+#: ISO 星期（1=周一）对应的叫法，运行日跳过原因用。
+_WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+#: 运行日跳过原因的后半句：「今天周一，不在运行日」。
+_OFF_DAY_REASON_SUFFIX = "，不在运行日"
 
 
 def _drop_unselectable_tasks(

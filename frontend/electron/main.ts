@@ -1,6 +1,15 @@
 import { detachPromptVirtualDisplay } from './services/virtualDisplayPromptActions'
 import { observeDiagnosticExport, observeDataBackup } from './services/diagnosticAnalytics'
-import { beginMainFeature, mainCountBucket } from './services/featureAnalytics'
+import { beginMainFeature } from './services/featureAnalytics'
+import { analyticsDuration } from './services/analyticsPolicy'
+import {
+  isScheduledWakeupLaunch,
+  keepAwakeForScheduledWakeup,
+  observeScheduledWakeupQuit,
+  cancelScheduledWakeupQuit,
+  finishScheduledWakeupQuit,
+  prepareSystemResumeRecovery,
+} from './services/scheduledWakeup'
 import { readBackendDocument } from './services/backendConfig'
 import {
   app,
@@ -25,12 +34,14 @@ import * as path from 'path'
 import { getAppRoot } from './services/environmentService'
 import {
   registerInitializationHandlers,
+  startDesktopStartup,
+  stopDesktopStartup,
   checkCriticalFilesViaRuntime,
-  getBackendService,
   getLocalApiEndpoint,
   resolveRuntimeInitContext,
 } from './ipc/initializationHandlers'
 import { registerFileHandlers } from './ipc/fileHandlers'
+import { registerFluxdownInstallHandlers } from './ipc/fluxdownInstallHandlers'
 import {
   isAnalyticsSender,
   isApplicationWindowSender,
@@ -60,14 +71,14 @@ import {
   canRequestRendererClose,
   markForceQuitFailed,
 } from './quitCoordinationState'
-import { decideRendererRecovery } from './rendererCrashRecovery'
+import { attachRendererRecovery } from './services/rendererRecoveryService'
 import { patchConfigFile } from './utils/configFile'
 
 import { getLogger, initializeLogger } from './services/logger'
 import { readLogContent, readLogIncrement } from './services/logFileReader'
 import { CollectorState, addDirectory } from './services/issueReportCore'
 import { createBetterGIIssueReport } from './services/bettergiIssueReportService'
-import { createMaaEndIssueReport } from './services/maaEndIssueReportService'
+import { openMaaEndLogBundles } from './services/maaEndIssueReportService'
 import { createMaaIssueReport } from './services/maaIssueReportService'
 import {
   createM9AIssueReport,
@@ -81,27 +92,66 @@ import { createOkNteIssueReport } from './services/okNteIssueReportService'
 import { createZzzOdIssueReport } from './services/zzzOdIssueReportService'
 import { createWhimboxIssueReport } from './services/whimboxIssueReportService'
 import {
-  captureMainRendererCrash,
   configureMainSentry,
   recordMainCount,
   recordMainStartup,
   setMainTelemetryEnabled,
 } from './services/sentry'
-import { applyInstanceIdentity, resolveStopAllTasksShortcut } from './services/instanceConfig'
 import {
-  PersistedRuntimeLaunchMode,
-  isPersistedRuntimeLaunchMode,
-  resolveRuntimeLaunchModeDetail,
-} from './services/runtime'
+  applyInstanceIdentity,
+  resolveStopAllTasksShortcut,
+  isDevelopmentEnvironment,
+  getDevelopmentServerUrl,
+  getRendererEnvironmentArguments,
+  getBackendOwnership,
+} from './services/instanceConfig'
+import { resolveRuntimeLaunchModeDetail } from './services/runtime'
 import AdmZip = require('adm-zip')
+import { migrateUserData, selectUserDataLock } from './services/userDataMigration'
+import { recordDesktopStartup } from './services/startupTiming'
 
-// 开发环境切换到独立的 userData 目录（必须在 app ready 之前）
+// 开发版目录必须在 app ready 之前确定。
 applyInstanceIdentity()
 
 // 初始化日志系统（必须在创建 logger 之前）
 initializeLogger()
-
+recordDesktopStartup('主进程模块加载')
 const logger = getLogger('主进程')
+
+const targetUserDataPath = app.getPath('userData')
+const legacyUserDataPath = path.join(
+  app.getPath('appData'),
+  isDevelopmentEnvironment() ? 'frontend-dev' : 'frontend'
+)
+let lockPath: string
+try {
+  lockPath = selectUserDataLock(legacyUserDataPath, targetUserDataPath)
+} catch (error) {
+  // 标记不可读时无法确定另一实例持有哪把锁，停止启动以免并发写入。
+  logger.error('读取用户数据迁移标记失败', error)
+  app.quit()
+  process.exit(1)
+}
+if (lockPath !== targetUserDataPath) app.setPath('userData', lockPath)
+const gotTheLock = app.requestSingleInstanceLock()
+if (!gotTheLock) {
+  app.quit()
+  process.exit(0)
+}
+
+const userDataMigration = migrateUserData(legacyUserDataPath, targetUserDataPath, lockPath)
+if (userDataMigration.path !== app.getPath('userData')) {
+  app.setPath('userData', userDataMigration.path)
+}
+app.setPath('sessionData', userDataMigration.path)
+
+if (userDataMigration.error) {
+  logger.warn(`用户数据迁移失败: ${userDataMigration.error}`)
+  if (lockPath === targetUserDataPath) {
+    app.quit()
+    process.exit(1)
+  }
+}
 const STOP_ALL_TASKS_SHORTCUT = resolveStopAllTasksShortcut()
 let isStoppingAllTasks = false
 
@@ -111,7 +161,8 @@ interface ApiResult {
 }
 
 // 托盘菜单项类型
-type TrayAction = 'show' | 'hide' | 'startTask' | 'stopAll' | 'restartApp' | 'quit'
+const TRAY_ACTIONS = ['show', 'hide', 'startTask', 'stopAll', 'quit'] as const
+type TrayAction = (typeof TRAY_ACTIONS)[number]
 
 interface TrayItem {
   id: string
@@ -127,6 +178,12 @@ const DEFAULT_TRAY_ITEMS: TrayItem[] = [
   { id: 'hide', label: '隐藏窗口', action: 'hide' },
   { id: 'quit', label: '退出', action: 'quit' },
 ]
+
+// 旧配置中已移除的动作不再显示；全部失效时恢复默认菜单。
+function normalizeTrayItems(items: TrayItem[]): TrayItem[] {
+  const supportedItems = items.filter(item => TRAY_ACTIONS.includes(item.action))
+  return supportedItems.length ? supportedItems : DEFAULT_TRAY_ITEMS
+}
 
 function showShortcutNotification(title: string, body: string): void {
   if (Notification.isSupported()) {
@@ -197,20 +254,8 @@ let forceKillPromise: Promise<void> | null = null
 async function forceKillRelatedProcesses(): Promise<void> {
   if (forceKillPromise) return forceKillPromise
   forceKillPromise = (async () => {
-    const backendService = getBackendService()
-
-    // Runtime 监督链路：只向监督进程发 shutdown（有上限，超时才 kill Runtime 进程本身），
-    // 后端进程树由 Runtime 的 Job Object 收走，不再走 processManager 的全局清理。
-    if (backendService.isRuntimeSupervised()) {
-      const result = await backendService.stopBackend()
-      if (!result.success) throw new Error(result.error || '未知错误')
-      logger.info('Runtime 监督的后端已关闭')
-      return
-    }
-
-    const result = await backendService.forceStopBackend()
-    if (!result.success) throw new Error(result.error || '未知错误')
-    logger.info('所有相关进程已清理')
+    await stopDesktopStartup(true)
+    logger.info('本次桌面启动的后端资源已释放')
   })().finally(() => {
     forceKillPromise = null
   })
@@ -238,6 +283,8 @@ function isRunningAsAdmin(): boolean {
 }
 
 let tray: Tray | null = null
+let forceTrayVisibleUntilWindowShown = false
+let nativeCloseHandlerReady = false
 let coordinatedQuit = false
 let forceQuitInProgress = false
 let closeTelemetry: ReturnType<typeof beginMainFeature<'app_close_finished'>> | null = null
@@ -251,12 +298,16 @@ let activeQuitPreparation: number | null = null
 let quitPreparationExpired = false
 const RENDERER_QUIT_FALLBACK_MS = 25000
 let saveWindowStateTimeout: NodeJS.Timeout | null = null
-let rendererCrashes: number[] = []
+let mainRendererRecovery: ReturnType<typeof attachRendererRecovery> | null = null
+const rendererCrashes: number[] = []
 let isInitialStartup = true // 标记是否为初次启动
-const isAutoStart = process.argv.includes('--auto-start') // 是否由开机自启动任务计划拉起
+const isScheduledWakeup = isScheduledWakeupLaunch(process.argv)
+const isAutoStart = process.argv.includes('--auto-start') || isScheduledWakeup
 
 // 配置接口
 interface AppConfig extends DesktopMascotHostPreferences {
+  confirmBeforeClose: boolean
+  lastCloseAction: 'quit' | 'tray'
   UI: {
     IfShowTray: boolean
     IfToTray: boolean
@@ -276,16 +327,14 @@ interface AppConfig extends DesktopMascotHostPreferences {
   Function: {
     IfEnableTelemetry: boolean
   }
-  // Runtime 灰度开关的持久化设置，见 services/runtime/launchConfig.ts 的三级优先级说明。
-  Runtime: {
-    LaunchMode: PersistedRuntimeLaunchMode
-  }
 
   [key: string]: unknown
 }
 
 // 默认配置
 const defaultConfig: AppConfig = {
+  confirmBeforeClose: true,
+  lastCloseAction: 'quit',
   UI: {
     IfShowTray: false,
     IfToTray: false,
@@ -304,9 +353,6 @@ const defaultConfig: AppConfig = {
   Function: {
     IfEnableTelemetry: true,
   },
-  Runtime: {
-    LaunchMode: 'auto',
-  },
   customBackgroundPath: '',
   customSurfaceOpacity: 1,
 }
@@ -321,6 +367,10 @@ function loadConfig(): AppConfig {
     if (fs.existsSync(configPath)) {
       const configData = fs.readFileSync(configPath, 'utf8')
       config = { ...config, ...JSON.parse(configData) }
+    }
+
+    if (Array.isArray(config.UI?.TrayItems)) {
+      config.UI.TrayItems = normalizeTrayItems(config.UI.TrayItems)
     }
 
     {
@@ -340,7 +390,7 @@ function loadConfig(): AppConfig {
 }
 
 // 保存配置
-function saveConfig(config: AppConfig) {
+function saveConfig(config: AppConfig): boolean {
   try {
     const appRoot = getAppRoot()
     const configDir = path.join(appRoot, 'config')
@@ -351,16 +401,18 @@ function saveConfig(config: AppConfig) {
     }
 
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8')
+    return true
   } catch {
     logger.error('保存配置失败')
+    return false
   }
 }
 
 configureMainSentry(loadConfig().Function?.IfEnableTelemetry !== false)
 
 // 创建托盘
-function createTray() {
-  if (tray) return
+function createTray(): boolean {
+  if (tray) return !tray.isDestroyed()
 
   // 尝试多个可能的图标路径
   const iconPaths = [
@@ -384,17 +436,23 @@ function createTray() {
       }
     }
 
-    // 如果所有路径都失败，创建一个默认图标
+    // 不创建空图标托盘，避免窗口隐藏后用户找不到恢复入口。
     if (!trayIcon || trayIcon.isEmpty()) {
-      logger.warn('无法加载托盘图标，使用默认图标')
-      trayIcon = nativeImage.createEmpty()
+      logger.error('无法加载托盘图标')
+      return false
     }
   } catch {
     logger.error('加载托盘图标失败')
-    trayIcon = nativeImage.createEmpty()
+    return false
   }
 
-  tray = new Tray(trayIcon)
+  try {
+    tray = new Tray(trayIcon)
+  } catch (error) {
+    const errorMsg = error instanceof Error ? error.message : String(error)
+    logger.error(`创建托盘失败: ${errorMsg}`)
+    return false
+  }
   tray.setToolTip('AUTO-MAS')
 
   // 从配置读取托盘菜单项，未配置时回落到默认菜单
@@ -403,8 +461,8 @@ function createTray() {
   const items = trayItems?.length ? trayItems : DEFAULT_TRAY_ITEMS
   rebuildTrayMenu(items)
 
-  // 双击托盘图标显示/隐藏窗口
-  tray.on('double-click', () => {
+  // 单击托盘图标显示/隐藏窗口
+  tray.on('click', () => {
     if (!mainWindow) return
     if (mainWindow.isVisible()) {
       hideMainWindow()
@@ -412,17 +470,21 @@ function createTray() {
       showMainWindow()
     }
   })
+
+  return true
 }
 
 // 显示主窗口
 function showMainWindow(): void {
   if (!mainWindow) return
+  forceTrayVisibleUntilWindowShown = false
   if (mainWindow.isMinimized()) {
     mainWindow.restore()
   }
   mainWindow.setSkipTaskbar(false) // 恢复任务栏图标
   mainWindow.show()
   mainWindow.focus()
+  updateTrayVisibility(loadConfig())
 }
 
 // 隐藏主窗口
@@ -435,12 +497,36 @@ function hideMainWindow(): void {
   mainWindow.hide()
 }
 
+function hideMainWindowToTray(): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false
+
+  try {
+    forceTrayVisibleUntilWindowShown = true
+    if (!createTray()) {
+      forceTrayVisibleUntilWindowShown = false
+      return false
+    }
+
+    mainWindow.setSkipTaskbar(true)
+    mainWindow.hide()
+    updateTrayVisibility(loadConfig())
+    return true
+  } catch (error) {
+    forceTrayVisibleUntilWindowShown = false
+    const errorMsg = error instanceof Error ? error.message : String(error)
+    logger.error(`最小化到托盘失败: ${errorMsg}`)
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showMainWindow()
+    }
+    return false
+  }
+}
+
 // 重建托盘右键菜单
 function rebuildTrayMenu(items: TrayItem[]): void {
   if (!tray) return
 
-  // 空列表时回落到默认菜单，避免托盘右键菜单为空
-  const effectiveItems = items.length ? items : DEFAULT_TRAY_ITEMS
+  const effectiveItems = normalizeTrayItems(items)
 
   const menuItems: MenuItemConstructorOptions[] = []
   effectiveItems.forEach((item, index) => {
@@ -481,30 +567,22 @@ function handleTrayAction(item: TrayItem): void {
         logger.warn('托盘启动任务缺少 taskId，忽略')
       }
       break
-    case 'restartApp':
     case 'quit':
-      // 退出/重启转发给渲染进程，与窗口关闭按钮走同一套确认流程
-      requestTrayAction(item.action === 'restartApp' ? 'restart' : 'quit')
+      // 退出转发给渲染进程，按任务运行状态确认。
+      requestTrayAction('quit')
       break
   }
 }
 
-// 请求渲染进程处理托盘动作：启动需读取任务 ID 新建调度台，退出/重启由渲染进程按运行状态弹统一确认窗
-function requestTrayAction(
-  action: 'quit' | 'restart' | 'startTask',
-  taskId?: string,
-  label?: string
-): void {
+// 请求渲染进程处理托盘动作：启动任务或按运行状态确认退出。
+function requestTrayAction(action: 'quit' | 'startTask', taskId?: string, label?: string): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('tray-action-request', { action, taskId, label })
   } else {
-    // 无主窗口时无法弹确认窗/新建调度台，仅退出与重启可直接执行；
+    // 无主窗口时无法弹确认窗/新建调度台，仅退出可直接执行；
     // renderer 不可用时 requestRendererClose 自动落入最终强杀兜底
-    logger.warn('无主窗口，无法处理托盘动作，仅可执行退出/重启')
-    if (action === 'restart') {
-      relaunchAfterQuit = true
-      requestRendererClose('托盘重启（无主窗口）')
-    } else if (action === 'quit') {
+    logger.warn('无主窗口，无法处理托盘动作，仅可执行退出')
+    if (action === 'quit') {
       requestRendererClose('托盘退出（无主窗口）')
     }
     // startTask 依赖渲染进程新建调度台，无窗口时忽略
@@ -540,6 +618,7 @@ function cancelQuitRequest(token?: number): void {
   quitPreparationExpired = false
   quitRequestInFlight = false
   relaunchAfterQuit = false
+  cancelScheduledWakeupQuit()
   showMainWindow()
 }
 
@@ -558,18 +637,7 @@ function finishCoordinatedQuit(): void {
     saveWindowStateTimeout = null
   }
   destroyTray()
-  if (relaunchAfterQuit) app.relaunch()
   app.quit()
-}
-
-async function shouldPreserveBackendForDevMode(): Promise<boolean> {
-  // 受 Runtime 监督的后端归 Runtime 生命周期管，即便是 development 模式也必须随之关闭，
-  // 否则 Electron 退出后会遗留一个没人负责的监督进程。
-  if (getBackendService().isRuntimeSupervised()) return false
-
-  const backendDevMode = await getBackendService().getBackendDevMode()
-  if (backendDevMode !== null) return backendDevMode
-  return Boolean(process.env.VITE_DEV_SERVER_URL) || !app.isPackaged
 }
 
 async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
@@ -579,16 +647,9 @@ async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
   clearQuitFallback()
   logger.error(`renderer 未完成协调退出，执行最终强制清理: ${reason}`)
 
-  // Electron 开发进程可能复用由开发者单独启动的后端；renderer 失联时也不能误杀。
-  if (await shouldPreserveBackendForDevMode()) {
-    logger.info('开发模式最终兜底：保留后端，仅关闭 Electron 前端')
-    finishCoordinatedQuit()
-    return
-  }
-
   try {
     await forceKillRelatedProcesses()
-    // forceStopBackend 只有在 scoped taskkill 已复查全部 PID 后才返回 success。
+    // Runtime 终态确认后才允许 Electron 退出。
     finishCoordinatedQuit()
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
@@ -604,6 +665,7 @@ async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
     forceQuitInProgress = retryableState.forceQuitInProgress
     quitRequestInFlight = retryableState.quitRequestInFlight
     relaunchAfterQuit = retryableState.relaunchAfterQuit
+    cancelScheduledWakeupQuit()
     if (mainWindow && !mainWindow.isDestroyed()) {
       showMainWindow()
     } else if (app.isReady()) {
@@ -625,6 +687,7 @@ async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
 function requestRendererClose(reason: string, confirmRunningTasks = false): void {
   if (!canRequestRendererClose({ coordinatedQuit, forceQuitInProgress, quitRequestInFlight }))
     return
+  observeScheduledWakeupQuit({ automatic: false })
   closeTelemetry ??= beginMainFeature('app_close_finished')
   const win = mainWindow
   if (!win || win.isDestroyed()) {
@@ -662,6 +725,8 @@ function updateTrayVisibility(config: AppConfig) {
     shouldShowTray = false
   }
 
+  if (forceTrayVisibleUntilWindowShown) shouldShowTray = true
+
   // 特殊情况：如果没有窗口显示且没有托盘，强制显示托盘避免程序成为幽灵
   if (!shouldShowTray && (!mainWindow || !mainWindow.isVisible()) && !tray) {
     shouldShowTray = true
@@ -669,8 +734,7 @@ function updateTrayVisibility(config: AppConfig) {
   }
 
   if (shouldShowTray && !tray) {
-    createTray()
-    logger.info('托盘图标已创建')
+    if (createTray()) logger.info('托盘图标已创建')
   } else if (!shouldShowTray && tray) {
     destroyTray()
     logger.info('托盘图标已销毁')
@@ -771,8 +835,8 @@ function parseConfigInteger(value: string | undefined, fallback: number): number
  * 打包分发不受影响（由 vite 产出的静态资源在 dist/ 中，正常读取）。
  */
 function assertDevelopmentRuntime(): void {
-  if (app.isPackaged) return
-  if (process.env.VITE_DEV_SERVER_URL) return
+  if (!isDevelopmentEnvironment()) return
+  if (getDevelopmentServerUrl()) return
 
   const message =
     '开发环境未设置 VITE_DEV_SERVER_URL：前端必须由 vite 开发服务器提供，' +
@@ -785,6 +849,7 @@ function assertDevelopmentRuntime(): void {
 }
 
 function createWindow() {
+  const windowStartedAt = performance.now()
   logger.info('开始创建主窗口')
 
   const config = loadConfig()
@@ -852,6 +917,7 @@ function createWindow() {
     show: false, // 改为 false，等待页面加载完成后再显示
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#000000' : '#ffffff', // 根据系统主题设置背景色
     webPreferences: {
+      additionalArguments: getRendererEnvironmentArguments(),
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
@@ -860,68 +926,44 @@ function createWindow() {
   })
 
   // 把局部的 win 赋值给模块级（供其他模块/函数用）
+  recordDesktopStartup('主窗口构造', windowStartedAt)
   mainWindow = win
+  nativeCloseHandlerReady = false
   desktopMascot.attachMainWindow(win)
   lastWindowActivity = null
 
+  // 页面拒绝关闭时撤销唤醒重启义务，不忽略 beforeunload 的阻止。
+  win.webContents.on('will-prevent-unload', cancelScheduledWakeupQuit)
+
+  win.webContents.on('did-start-loading', () => {
+    nativeCloseHandlerReady = false
+  })
+
   // 崩溃时窗口若在托盘里，恢复后保持隐藏，不要自己弹出来打断用户。
   let keepHiddenAfterRecovery = false
+  let hasShownMainWindow = false
+  win.once('show', () => {
+    hasShownMainWindow = true
+  })
 
   // 主框架重载或导航后旧确认窗已销毁，撤销等待；同文档路由切换不触发此事件。
   win.webContents.on('did-navigate', () => {
     if (quitConfirmationPending) cancelQuitRequest()
   })
 
-  // 渲染进程崩溃恢复。Electron 不会自动重建崩掉的渲染进程：BrowserWindow 还在，
-  // 托盘和显示/隐藏都正常，但里面的 frame 已经没了，用户看到的是一个永远黑着的
-  // 窗口，只能从任务管理器强杀。没有这个监听时日志里也不会留下任何记录。
-  win.webContents.on('render-process-gone', (_event, details) => {
-    // 等待确认或保存期间 renderer 消失就取消退出，按通常崩溃流程恢复。
-    if (quitConfirmationPending) cancelQuitRequest()
-    else if (activeQuitPreparation !== null) cancelQuitRequest(activeQuitPreparation)
-    const decision = decideRendererRecovery({
-      reason: details.reason,
-      exitCode: details.exitCode,
-      isQuitting: coordinatedQuit || forceQuitInProgress || quitRequestInFlight,
-      isWindowDestroyed: win.isDestroyed(),
-      now: Date.now(),
-      previousCrashes: rendererCrashes,
-    })
-    rendererCrashes = decision.crashes
-
-    if (decision.action === 'ignore') {
-      logger.info(decision.detail)
-      return
-    }
-
-    logger.error(decision.detail)
-    captureMainRendererCrash({
-      reason: details.reason,
-      exitCode: details.exitCode,
-      crashCount: decision.crashCount,
-      action: decision.action,
-      detail: decision.detail,
-    })
-
-    beginMainFeature('renderer_recovery_decided').finish({
-      reason_kind:
-        details.reason === 'crashed'
-          ? 'crashed'
-          : details.reason === 'oom'
-            ? 'oom'
-            : details.reason === 'killed'
-              ? 'killed'
-              : details.reason === 'launch-failed'
-                ? 'launch_failed'
-                : 'other',
-      recovery_action: decision.action === 'give-up' ? 'give_up' : 'reload',
-      count_bucket: mainCountBucket(decision.crashCount),
-      outcome: 'accepted',
-    })
-    if (decision.action === 'give-up') return
-
-    keepHiddenAfterRecovery = !win.isVisible()
-    win.webContents.reload()
+  mainRendererRecovery = attachRendererRecovery(win, {
+    crashHistory: rendererCrashes,
+    isQuitting: () => coordinatedQuit || forceQuitInProgress || quitRequestInFlight,
+    onRendererGone: () => {
+      nativeCloseHandlerReady = false
+      // 等待确认或保存期间 renderer 消失就取消退出，按通常崩溃流程恢复。
+      if (quitConfirmationPending) cancelQuitRequest()
+      else if (activeQuitPreparation !== null) cancelQuitRequest(activeQuitPreparation)
+    },
+    onReload: () => {
+      // 崩溃前窗口就在托盘里，重载后继续保持隐藏。
+      keepHiddenAfterRecovery = hasShownMainWindow && !win.isVisible()
+    },
   })
 
   let responseIncident: ReturnType<
@@ -968,7 +1010,7 @@ function createWindow() {
     if (keepHiddenAfterRecovery) {
       keepHiddenAfterRecovery = false
       notifyWindowActivity('background')
-      logger.info('渲染进程已恢复，窗口保持托盘隐藏状态')
+      logger.info('重载页面已加载，窗口保持托盘隐藏状态')
       return
     }
 
@@ -1058,7 +1100,13 @@ function createWindow() {
 
   win.setMenuBarVisibility(false)
   assertDevelopmentRuntime()
-  const devServer = process.env.VITE_DEV_SERVER_URL
+  const pageLoadStartedAt = performance.now()
+  win.webContents.once('dom-ready', () => recordDesktopStartup('页面 DOM 就绪', pageLoadStartedAt))
+  win.once('ready-to-show', () => recordDesktopStartup('窗口可绘制', pageLoadStartedAt))
+  win.webContents.once('did-finish-load', () =>
+    recordDesktopStartup('页面加载完成', pageLoadStartedAt)
+  )
+  const devServer = getDevelopmentServerUrl()
   if (devServer) {
     logger.info(`加载开发服务器: ${devServer}`)
     win.loadURL(devServer)
@@ -1070,25 +1118,25 @@ function createWindow() {
 
   // 窗口事件处理
   win.on('close', (event: Electron.Event) => {
-    const currentConfig = loadConfig()
     const quitState = { coordinatedQuit, forceQuitInProgress, quitRequestInFlight }
 
-    if (!canElectronExitImmediately(quitState)) {
+    if (!mainRendererRecovery?.isSessionEnding() && !canElectronExitImmediately(quitState)) {
       event.preventDefault()
       if (forceQuitInProgress) {
         logger.warn('强制清理仍在进行，暂不允许窗口提前关闭')
         return
       }
-      if (currentConfig.UI.IfToTray && !quitRequestInFlight) {
-        win.hide()
-        win.setSkipTaskbar(true)
-        updateTrayVisibility(currentConfig)
-        logger.info('窗口已最小化到托盘，任务栏图标已隐藏')
+      if (
+        win.webContents.isDestroyed() ||
+        win.webContents.isCrashed() ||
+        !nativeCloseHandlerReady
+      ) {
+        requestRendererClose('窗口关闭（renderer 不可用或尚未就绪）', true)
       } else {
-        requestRendererClose('窗口关闭', process.platform === 'darwin')
+        win.webContents.send('native-window-close-requested')
       }
     } else {
-      // 仅在 renderer 已完成协调退出后允许真实关闭窗口，并立即保存窗口状态
+      // 协调退出和系统会话结束均直接关闭，并立即保存窗口状态。
       if (!win.isDestroyed()) {
         try {
           const config = loadConfig()
@@ -1114,6 +1162,8 @@ function createWindow() {
 
   win.on('closed', () => {
     logger.info('主窗口已关闭')
+    mainRendererRecovery = null
+    nativeCloseHandlerReady = false
     closeVirtualDisplayPrompt()
     // 清理监听（可选）
     screen.removeListener('display-metrics-changed', handleDisplayConfigurationChanged)
@@ -1199,6 +1249,7 @@ function createWindow() {
 
   // 初始托盘配置（使用文件配置）
   updateTrayVisibility(config)
+  recordDesktopStartup('主窗口与 IPC 装配', windowStartedAt)
 
   // 等待窗口准备完成后再初始化托盘和处理启动配置
   win.webContents.once('did-finish-load', () => {
@@ -1247,6 +1298,7 @@ function createLogWindow(file?: LogWindowFile) {
     height: 800,
     title: '日志查看 - AUTO-MAS',
     webPreferences: {
+      additionalArguments: getRendererEnvironmentArguments(),
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
@@ -1256,7 +1308,7 @@ function createLogWindow(file?: LogWindowFile) {
   })
 
   const hash = file ? `/logs?file=${file}` : '/logs'
-  const devServer = process.env.VITE_DEV_SERVER_URL
+  const devServer = getDevelopmentServerUrl()
   if (devServer) {
     logWindow.loadURL(`${devServer}#${hash}`)
   } else {
@@ -1387,6 +1439,7 @@ function showVirtualDisplayPrompt(payload: VirtualDisplayPromptPayload): void {
     show: false,
     title: '虚拟显示器 - AUTO-MAS',
     webPreferences: {
+      additionalArguments: getRendererEnvironmentArguments(),
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
@@ -1397,7 +1450,7 @@ function showVirtualDisplayPrompt(payload: VirtualDisplayPromptPayload): void {
   win.setMenuBarVisibility(false)
 
   const hash = '/vdd-prompt'
-  const devServer = process.env.VITE_DEV_SERVER_URL
+  const devServer = getDevelopmentServerUrl()
   if (devServer) {
     win.loadURL(`${devServer}#${hash}`)
   } else {
@@ -1644,11 +1697,25 @@ registerIssueReportExporter(
   'MAA-logs',
   createMaaIssueReport
 )
-registerIssueReportExporter(
-  'maaend:exportIssueReport',
-  '导出 MaaEnd 问题包',
-  'MaaEnd-logs',
-  createMaaEndIssueReport
+ipcMain.handle('maaend:exportIssueReport', async () =>
+  observeDiagnosticExport('maaend:exportIssueReport', async () => {
+    try {
+      if (!mainWindow) return { success: false, error: '窗口未初始化' }
+      return await openMaaEndLogBundles(getLocalApiEndpoint(), {
+        selectDirectory: async () => {
+          const result = await dialog.showOpenDialog(mainWindow!, {
+            title: '选择 MaaEnd 日志保存目录',
+            properties: ['openDirectory', 'createDirectory'],
+          })
+          return result.canceled ? null : (result.filePaths[0] ?? null)
+        },
+        openDirectory: directory => shell.openPath(directory),
+      })
+    } catch (error) {
+      logger.error('打开或保存 MaaEnd 日志失败:', error)
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  })
 )
 registerIssueReportExporter(
   'okww:exportIssueReport',
@@ -1810,9 +1877,13 @@ ipcMain.handle('open-dev-tools', () => {
 
 // 窗口控制
 ipcMain.handle('window-minimize', () => {
-  if (mainWindow) {
-    mainWindow.minimize()
-  }
+  if (!mainWindow || mainWindow.isDestroyed()) return false
+
+  const config = loadConfig()
+  if (config.UI.IfToTray) return hideMainWindowToTray()
+
+  mainWindow.minimize()
+  return true
 })
 
 ipcMain.handle('window-maximize', () => {
@@ -1829,6 +1900,23 @@ ipcMain.handle('window-close', () => {
   requestRendererClose('renderer 请求关闭窗口')
 })
 
+// 页面加载事件不能证明 Vue 已挂载；只接受当前主窗口主 frame 的就绪信号。
+ipcMain.on('renderer-ready', event => {
+  if (!isApplicationWindowSender(event, mainWindow, { allowDevelopment: true })) return
+  recordDesktopStartup('Vue 根组件就绪')
+  if (event.senderFrame) mainRendererRecovery?.rendererReady(event.senderFrame)
+})
+
+ipcMain.on('native-window-close-handler-ready', event => {
+  if (mainWindow && event.sender === mainWindow.webContents) {
+    nativeCloseHandlerReady = true
+  }
+})
+
+ipcMain.handle('window-hide-to-tray', () => {
+  return hideMainWindowToTray()
+})
+
 ipcMain.handle('get-window-activity', () => {
   if (lastWindowActivity) {
     return lastWindowActivity
@@ -1843,18 +1931,7 @@ ipcMain.handle('get-window-activity', () => {
 
 // 窗口聚焦（从托盘/最小化状态恢复并激活到前台）
 ipcMain.handle('window-focus', () => {
-  if (mainWindow) {
-    // 如果窗口最小化，先恢复
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore()
-    }
-    // 恢复任务栏图标
-    mainWindow.setSkipTaskbar(false)
-    // 显示窗口
-    mainWindow.show()
-    // 聚焦窗口
-    mainWindow.focus()
-  }
+  showMainWindow()
 })
 
 // 电源操作倒计时警示：把窗口从托盘/最小化拉到最前并临时置顶。
@@ -1906,8 +1983,9 @@ ipcMain.handle('app-restart-on-quit', () => {
 })
 
 // renderer 仅在后端优雅关闭或超时兜底完成后调用，作为最终退出确认。
-ipcMain.on('app-backend-close-observed', event => {
+ipcMain.on('app-backend-close-observed', (event, request: unknown) => {
   if (!isAnalyticsSender(event)) return
+  observeScheduledWakeupQuit(request)
   closeTelemetry ??= beginMainFeature('app_close_finished')
   closeTelemetryKind = 'backend'
 })
@@ -1933,6 +2011,7 @@ ipcMain.handle('app-wait-for-quit-confirmation', () => {
 ipcMain.handle('app-prepare-quit', () => {
   if (coordinatedQuit || forceQuitInProgress) return null
   if (activeQuitPreparation !== null) return activeQuitPreparation
+  observeScheduledWakeupQuit({ automatic: false })
   closeTelemetry ??= beginMainFeature('app_close_finished')
   clearQuitFallback()
   quitConfirmationPending = false
@@ -2016,6 +2095,35 @@ ipcMain.handle('select-file', async (event, filters = []) => {
   return result.canceled ? [] : result.filePaths
 })
 
+// 保存文本内容到用户选择的位置（用于导出下载日志等小体积文本）
+ipcMain.handle(
+  'save-text-file',
+  async (
+    _event,
+    defaultName: string,
+    content: string,
+    filters = [],
+    dialogOptions: { dialogTitle?: string; buttonLabel?: string } = {}
+  ) => {
+    if (!mainWindow) return { success: false, error: '窗口未就绪' }
+    const result = await dialog.showSaveDialog(mainWindow, {
+      title: dialogOptions.dialogTitle ?? '导出日志',
+      defaultPath: defaultName,
+      filters: filters.length > 0 ? filters : [{ name: '所有文件', extensions: ['*'] }],
+      ...(dialogOptions.buttonLabel ? { buttonLabel: dialogOptions.buttonLabel } : {}),
+    })
+    if (result.canceled || !result.filePath) {
+      return { success: false, error: '用户取消' }
+    }
+    try {
+      await fs.promises.writeFile(result.filePath, content, 'utf-8')
+      return { success: true, filePath: result.filePath }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+)
+
 // 在系统默认浏览器中打开URL
 ipcMain.handle('open-url', async (_event, url: string) => {
   try {
@@ -2060,43 +2168,14 @@ ipcMain.handle('show-item-in-folder', async (_event, filePath: string) => {
   }
 })
 
-// Runtime 上下文 - 初始化界面开局问一次：走没走 Runtime、回退日志文件、可用镜像键
+// Runtime 上下文 - 初始化界面的运行模式与回退日志文件
 ipcMain.handle('get-runtime-init-context', async () => resolveRuntimeInitContext())
 
 // 关键文件检查 - 每次都重新检查exe文件是否存在
 ipcMain.handle('check-critical-files', async () => {
   try {
     // Runtime 链路不再有 environment/python 这套目录，改问 Runtime doctor 要受管布局。
-    const runtimeCheck = await checkCriticalFilesViaRuntime()
-    if (runtimeCheck) return runtimeCheck
-
-    const appRoot = getAppRoot()
-
-    // 检查Python可执行文件
-    const pythonPath = path.join(appRoot, 'environment', 'python', 'python.exe')
-    const pythonExists = fs.existsSync(pythonPath)
-
-    // 检查pip（通常与Python一起安装）
-    const pipPath = path.join(appRoot, 'environment', 'python', 'Scripts', 'pip.exe')
-    const pipExists = fs.existsSync(pipPath)
-
-    // 检查Git可执行文件
-    const gitPath = path.join(appRoot, 'environment', 'git', 'bin', 'git.exe')
-    const gitExists = fs.existsSync(gitPath)
-
-    // 检查后端主文件
-    const mainPyPath = path.join(appRoot, 'main.py')
-    const mainPyExists = fs.existsSync(mainPyPath)
-
-    const result = {
-      pythonExists,
-      pipExists,
-      gitExists,
-      mainPyExists,
-    }
-
-    logger.info('关键文件检查结果')
-    return result
+    return await checkCriticalFilesViaRuntime()
   } catch {
     logger.error('检查关键文件失败')
     return {
@@ -2201,10 +2280,14 @@ ipcMain.handle('update-tray-settings', async (_event, uiSettings) => {
 
 // 更新托盘自定义菜单项
 ipcMain.handle('update-tray-config', async (_event, trayItems: TrayItem[]) => {
+  const telemetryContext = analyticsService.getContext()
+  const startedAt = performance.now()
+  let saved = false
   try {
     const currentConfig = loadConfig()
-    currentConfig.UI = { ...currentConfig.UI, TrayItems: trayItems }
-    saveConfig(currentConfig)
+    currentConfig.UI = { ...currentConfig.UI, TrayItems: normalizeTrayItems(trayItems) }
+    saved = saveConfig(currentConfig)
+    if (!saved) return false
 
     // 销毁并重建托盘，强制右键菜单即时刷新为新配置；刷新失败不应导致配置保存失败
     try {
@@ -2219,6 +2302,17 @@ ipcMain.handle('update-tray-config', async (_event, trayItems: TrayItem[]) => {
   } catch (error) {
     logger.error('更新托盘菜单项失败')
     throw error
+  } finally {
+    analyticsService.recordMainEvent(telemetryContext, {
+      name: 'config_write_finished',
+      props: {
+        owner_kind: 'settings',
+        section_kind: 'ui',
+        script_type: 'none',
+        outcome: saved ? 'success' : 'failure',
+        duration_bucket: analyticsDuration(performance.now() - startedAt),
+      },
+    })
   }
 })
 
@@ -2322,61 +2416,17 @@ ipcMain.handle('set-initialized-version', async (_event, version: string) => {
   }
 })
 
-// Runtime 灰度开关：持久化设置 + 当前生效值（供设置界面展示来源与效果，重启后生效）
-ipcMain.handle('get-runtime-launch-mode', async () => {
-  try {
-    const config = loadConfig()
-    const persisted = isPersistedRuntimeLaunchMode(config.Runtime?.LaunchMode)
-      ? config.Runtime.LaunchMode
-      : 'auto'
-    const resolution = resolveRuntimeLaunchModeDetail(getAppRoot())
-    return { persisted, mode: resolution.mode, source: resolution.source }
-  } catch (error) {
-    logger.error('读取 Runtime 启动方式失败', error)
-    return { persisted: 'auto', mode: 'off', source: 'default' }
-  }
-})
-
-ipcMain.handle('set-runtime-launch-mode', async (_event, mode: unknown) => {
-  if (!isPersistedRuntimeLaunchMode(mode)) {
-    throw new TypeError(`不支持的 Runtime 启动方式: ${String(mode)}`)
-  }
-
-  try {
-    const config = loadConfig()
-    config.Runtime = { ...config.Runtime, LaunchMode: mode }
-    saveConfig(config)
-    logger.info(`Runtime 启动方式已设置为: ${mode}`)
-
-    const resolution = resolveRuntimeLaunchModeDetail(getAppRoot())
-    return { persisted: mode, mode: resolution.mode, source: resolution.source }
-  } catch (error) {
-    logger.error('保存 Runtime 启动方式失败', error)
-    throw error
-  }
-})
+// 只读运行模式供后端更新和诊断页面使用。
+ipcMain.handle('get-runtime-launch-mode', () => resolveRuntimeLaunchModeDetail())
 
 // 应用生命周期
-// 保证应用单例运行
-const gotTheLock = app.requestSingleInstanceLock()
-
-if (!gotTheLock) {
-  app.quit()
-  process.exit(0)
-}
-
 // 在沙箱环境下运行会导致无法启动子进程，强制禁用沙箱
 app.commandLine.appendSwitch('no-sandbox')
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, argv) => {
+  if (keepAwakeForScheduledWakeup(argv)) return
   if (mainWindow) {
-    // 如果窗口最小化，先恢复
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore()
-    }
-    mainWindow.setSkipTaskbar(false)
-    mainWindow.show()
-    mainWindow.focus()
+    showMainWindow()
   }
 })
 
@@ -2389,12 +2439,14 @@ app.on('child-process-gone', (_event, details) => {
 })
 
 app.on('will-quit', () => {
+  finishScheduledWakeupQuit({ restart: relaunchAfterQuit })
   disposeAnalytics()
   desktopMascot.dispose()
   globalShortcut.unregisterAll()
 })
 
 app.on('before-quit', event => {
+  if (mainRendererRecovery?.isSessionEnding()) return
   if (canElectronExitImmediately({ coordinatedQuit, forceQuitInProgress, quitRequestInFlight })) {
     return
   }
@@ -2407,11 +2459,27 @@ app.on('before-quit', event => {
 })
 
 app.whenReady().then(async () => {
+  keepAwakeForScheduledWakeup(process.argv)
+  recordDesktopStartup('Electron 就绪')
+  const startupConfig = loadConfig()
+  void startDesktopStartup({
+    version: app.getVersion(),
+    initializedVersion:
+      typeof startupConfig.initializedVersion === 'string'
+        ? startupConfig.initializedVersion
+        : undefined,
+    autoUpdate: startupConfig.Update.IfAutoUpdate,
+  }).then(result => {
+    if (!result.success) logger.warn(`桌面启动未完成: ${result.error ?? result.code}`)
+  })
+  const handlersStartedAt = performance.now()
   registerAnalyticsHandlers(() => mainWindow)
+  registerFluxdownInstallHandlers(() => mainWindow, getLocalApiEndpoint)
   refreshAnalyticsPreference()
   analyticsService.recordAppStarted({
-    launch_kind: isAutoStart ? 'auto_start' : 'manual',
-    runtime_mode: resolveRuntimeLaunchModeDetail(getAppRoot()).mode,
+    launch_kind: isScheduledWakeup ? 'scheduled_wakeup' : isAutoStart ? 'auto_start' : 'manual',
+    runtime_mode:
+      getBackendOwnership() === 'owned' ? resolveRuntimeLaunchModeDetail().mode : 'unknown',
     release_channel: app.getVersion().includes('-beta.') ? 'beta' : 'stable',
   })
   logger.info(`应用版本: ${app.getVersion()}`)
@@ -2444,12 +2512,14 @@ app.whenReady().then(async () => {
   }
 
   powerMonitor.on('resume', () => {
+    prepareSystemResumeRecovery()
     logger.info('主进程检测到系统恢复，通知 renderer 检查后端连接')
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('system-resumed')
     }
   })
 
+  recordDesktopStartup('就绪后处理器与桌面能力注册', handlersStartedAt)
   createWindow()
 })
 

@@ -5,7 +5,6 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime
 
-from app.core.ws import Publisher, protocol
 from app.models.config import (
     BAAHConfig,
     BetterGIConfig,
@@ -19,17 +18,18 @@ from app.models.config import (
     WhimboxConfig,
     ZzzOdConfig,
 )
-from app.models.schema import WSTaskNoticeData
 from app.models.task import LogRecord, ScriptItem, TaskExecuteBase, UserItem
+from app.services import execute_script_task
 from app.task.failure_capture_core import FailureCapture
 from app.task.proxy_helpers import push_dispatch_log
-from app.utils.logger import get_logger
+from app.utils import get_logger
+from app.utils.common.process.scope import detached_process_context
 
 logger = get_logger("脚本运行")
 
 # 进程级在途维护检测句柄：``asyncio.to_thread`` 的底层调用无法被取消，句柄
-# 必须由跨 AutoProxy 实例（跨用户、跨重新运行）有效的 owner 持有——调度会
-# 逐用户新建 AutoProxy，实例级句柄随实例失效，卡住的截图/OCR 便会在同一个
+# 必须由跨 AutoProxy 实例（跨账号、跨重新运行）有效的 owner 持有——调度会
+# 逐账号新建 AutoProxy，实例级句柄随实例失效，卡住的截图/OCR 便会在同一个
 # 默认执行器里继续累积。按脚本条目（script_id）分槽：ok-nte 与 ok-ww 是不同的
 # 检测资源，互不阻塞。只有底层真正结束才释放。
 _INFLIGHT_DETECTIONS: dict[str, asyncio.Task] = {}
@@ -49,7 +49,7 @@ def _running_inflight_detection(script_id: str) -> asyncio.Task | None:
         return task
     _INFLIGHT_DETECTIONS.pop(script_id, None)
     # 取回异常，避免「Task exception was never retrieved」告警
-    with suppress(Exception):
+    with suppress(asyncio.CancelledError, Exception):
         task.exception()
     return None
 
@@ -69,15 +69,17 @@ type ProxyScriptConfigType = (
 
 
 class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecuteBase):
+    """[兼容旧专项] 旧单用户自动代理基类；新 L4 自动代理执行器继承 AutoProxyWorker。"""
+
     _failure_capture: FailureCapture | None = None
 
     def _on_finalize_cancel_requested(self) -> None:
+        """[兼容旧专项] 仅桥接旧专项取消；新执行器在所属层响应取消。"""
         if self._failure_capture is not None:
             self.stopped_manually = True
             self._failure_capture.cancel()
 
     # 总时限涵盖等待和全部重试，不随日志推进重置；收尾必须完成后再切换账号。
-    wait_for_finalizer_on_cancel = True
 
     script_info: ScriptItem
     script_config: S
@@ -85,7 +87,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
     cur_user_config: U
     # 当前尝试的日志记录用于维护跳过等运行期记账。
     cur_user_log: LogRecord
-    # 用户级前/后脚本成对标记：前置跑过才收尾后置，且每用户只收尾一次。
+    # 账号级前/后脚本成对标记：前置跑过才收尾后置，且每账号只收尾一次。
     _user_scripts_started: bool = False
     # 运行期维护弹窗监视的命中结论（含原文），未命中为 None；由
     # watch_game_maintenance 写入、main_task 出等待循环后消费。
@@ -102,10 +104,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
         return self.script_config.Run.HardTimeLimit * 60
 
     async def run_user_scripts_before(self) -> None:
-        """执行用户级任务前脚本；每用户一次，先于全部重试。"""
-
-        # 就地导入：专项包会反向导入本模块，模块级导入会成环。
-        from app.task.general.tools import execute_script_task
+        """执行账号级任务前脚本；每账号一次，先于全部重试。"""
 
         self._user_scripts_started = True
         if getattr(self.cur_user_config.Info, "IfScriptBeforeTask", False):
@@ -115,9 +114,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
             )
 
     async def run_user_scripts_after(self) -> None:
-        """执行用户级任务后脚本；前置未执行过时跳过，保证成对且只一次。"""
-
-        from app.task.general.tools import execute_script_task
+        """执行账号级任务后脚本；前置未执行过时跳过，保证成对且只一次。"""
 
         if not self._user_scripts_started:
             return
@@ -129,14 +126,14 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
                     "脚本后任务",
                 )
             except Exception as error:
-                message = f"用户任务后脚本执行失败：{error}"
+                message = f"账号任务后脚本执行失败：{error}"
                 logger.opt(exception=True).warning(message)
                 logs = self.cur_user_item.iter_history_logs()
                 if logs:
-                    logs[-1][1].content.append(message + "\n")
+                    await logs[-1][1].append_content(message + "\n")
 
     async def skip_on_game_maintenance(self, detect: Callable[[], str | None]) -> bool:
-        """游戏画面维护检测：命中维护弹窗文本则把当前用户记为维护跳过。
+        """游戏画面维护检测：命中维护弹窗文本则把当前账号记为维护跳过。
 
         公告通道（ScriptManagerBase.skip_maintenance_user）在启动前完成跳过；
         这里兜底「公告未覆盖但弹窗已出现」的场景，只覆盖游戏窗口已存在的
@@ -151,11 +148,11 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
             return False
 
         reason = f"游戏维护中，本次跳过（画面检测到：{maintenance_text}）"
-        self.cur_user_item.status = "跳过"
-        self.cur_user_item.maintenance_skipped = True
-        self.cur_user_log.status = reason
-        self.cur_user_log.content = [reason]
-        logger.info(f"用户 {self.cur_user_item.name} - {reason}")
+        await self.cur_user_item.set_state(status="跳过")
+        self.user_state(self.cur_user_item).maintenance_skipped = True
+        await self.cur_user_log.set_state(status=reason)
+        await self.cur_user_log.set_state(content=[reason])
+        logger.info(f"账号 {self.cur_user_item.name} - {reason}")
         await self.notify_maintenance_skip(reason)
         return True
 
@@ -166,7 +163,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
 
         ``asyncio.to_thread`` 已开始的调用无法被取消（Python 3.12 语义），
         故超时只放弃异步等待、不取消实际检测任务。在途句柄由进程级 registry
-        按 script_id 持有，跨用户与重新运行都有效；其真正结束前不再投递新的
+        按 script_id 持有，跨账号与重新运行都有效；其真正结束前不再投递新的
         检测，避免卡住的截图/OCR 在执行器里叠加。
         """
 
@@ -174,7 +171,9 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
         if _running_inflight_detection(script_id) is not None:
             # 上一轮底层检测仍未结束：跳过本轮采样（按未命中处理）
             return None
-        task = asyncio.ensure_future(asyncio.to_thread(detect))
+        task = asyncio.create_task(
+            asyncio.to_thread(detect), context=detached_process_context()
+        )
         _INFLIGHT_DETECTIONS[script_id] = task
         try:
             text = await asyncio.wait_for(
@@ -192,11 +191,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
 
         try:
             await push_dispatch_log(self.script_info, reason)
-            await Publisher.send(
-                id=self.task_info.task_id,
-                type=protocol.TASK_NOTICE,
-                data=WSTaskNoticeData(level="info", message=reason),
-            )
+            await self.send_notice(level="info", message=reason)
         except Exception:
             logger.opt(exception=True).warning("维护跳过通知推送失败（忽略）")
 
@@ -236,23 +231,25 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
                 self._maintenance_reason = (
                     f"游戏维护中，本次跳过（运行期间画面检测到：{maintenance_text}）"
                 )
-                self.cur_user_item.status = "跳过"
-                self.cur_user_item.maintenance_skipped = True
+                await self.cur_user_item.set_state(status="跳过")
+                self.user_state(self.cur_user_item).maintenance_skipped = True
                 logger.info(
-                    f"用户 {self.cur_user_item.name} - {self._maintenance_reason}"
+                    f"账号 {self.cur_user_item.name} - {self._maintenance_reason}"
                 )
             finally:
                 # 通知由 main_task 在最终判定处推送；这里必须让等待循环退出
                 stop.set()
             return
 
-    def clear_maintenance_hit(self) -> None:
+    async def clear_maintenance_hit(self) -> None:
         """成功结论优先：清除运行期晚到的维护命中标记，避免被误报成维护跳过。"""
-        self.cur_user_item.maintenance_skipped = False
+        self.user_state(self.cur_user_item).maintenance_skipped = False
         self._maintenance_reason = None
 
     async def _finalize_task(self) -> None:
-        """收尾时成对执行后置脚本；收尾被取消或异常中断也仍会尝试执行。"""
+        """[兼容旧专项] 旧收尾方法名；新执行器在 TaskBase.final_task 完成所属资源恢复。
+
+        收尾时成对执行后置脚本；收尾被取消或异常中断也仍会尝试执行。"""
 
         try:
             await super()._finalize_task()
@@ -264,6 +261,7 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
                 logger.warning("上一轮游戏画面维护检测仍未结束，本轮不再投递新检测")
 
     async def _run_main_task(self) -> None:
+        """[兼容旧专项] 旧主流程加超时保护；新 L4 的业务超时在执行器所属层实现。"""
         timeout = asyncio.timeout(self.run_timeout_seconds)
         try:
             async with timeout:
@@ -275,13 +273,13 @@ class ScriptAutoProxyBase[S: ProxyScriptConfigType, U: UserConfigType](TaskExecu
 
             message = f"运行超过 {self.run_timeout_seconds / 60:g} 分钟，已终止"
             user = self.cur_user_item
-            user.status = "异常"
+            await user.set_state(status="异常")
             if user.log_record:
                 record = user.log_record[max(user.log_record)]
             else:
                 record = LogRecord()
-                user.add_log_record(datetime.now().astimezone(), record)
-            record.status = message
-            record.content.append(message)
-            self.script_info.log = f"{message}\n正在中止相关程序"
+                record = await user.add_log_record(datetime.now().astimezone(), record)
+            await record.set_state(status=message)
+            await record.append_content(message)
+            await self.script_info.set_log(f"{message}\n正在中止相关程序")
             logger.warning(f"{self.script_info.name} - {user.name}: {message}")

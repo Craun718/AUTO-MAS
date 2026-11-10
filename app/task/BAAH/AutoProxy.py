@@ -36,32 +36,37 @@ from pathlib import Path
 from typing import Any
 
 from app.config import ConfigCollection
-from app.core import Config
-from app.core.history import history_store
-from app.core.ws import Publisher, protocol
-from app.log_box import LogCollect, LogType, log_box
+from app.core import Config, Notify, Publisher
+from app.core.notify.task_content import (
+    build_script_statistics_payload as build_script_statistics_payload,
+)
+from app.core.ws import protocol
 from app.models.config import BAAHConfig, BAAHPlanConfig, BAAHUserConfig
 from app.models.emulator import DeviceBase
-from app.models.notification_ports import LocalNotice
+from app.models.notification import LocalNotice
 from app.models.schema import HistoryWrite, WSTaskNoticeData
-from app.models.task import LogRecord, ScriptItem
-from app.services import System
+from app.models.task import LogRecord, ScriptItem, UserItem
 from app.task.base import ScriptAutoProxyBase
-from app.task.notify_core import build_script_statistics_payload
-from app.task.proxy_helpers import append_push_log
-from app.tools.bluearchive_activity import BlueArchiveLineType, has_running_activity
-from app.utils import LogMonitor, ProcessManager, compile_log_signs, get_logger
-from app.utils.constants import UTC4
-from app.utils.update_files import directory_lock
+from app.tools.common.game_calendar import bluearchive as _tool_bluearchive_activity
+from app.utils import (
+    LOG_TYPE_NORMAL,
+    UTC4,
+    LogMonitor,
+    ProcessManager,
+    compile_log_signs,
+    get_logger,
+    log_box,
+    process,
+)
+from app.utils import update_files as _utils_update_files
+from app.utils.common.log import sources as log_source
 
 from .tools import (
-    BAAH_PUSH_RULES,
     CONFIG_DIR_NAME,
     LOG_DIR_RELATIVE,
     SOFTWARE_CONFIG_RELATIVE,
     ManagedConfigBackup,
     apply_managed_config,
-    baah_resolve,
     latest_log_file,
     read_json,
     resolve_config_name,
@@ -69,6 +74,7 @@ from .tools import (
     resolve_user_config_path,
     restore_managed_config,
 )
+from .tools import push_log as _push_log
 
 logger = get_logger("BAAH 自动代理")
 
@@ -140,7 +146,7 @@ def prioritize_event_quest(
     没有任何效果。
 
     Args:
-        task_order_group: 用户配置里的 ``TASK_ORDER_GROUP`` 取值。
+        task_order_group: 账号配置里的 ``TASK_ORDER_GROUP`` 取值。
         enabled: 是否处于活动期间。
 
     Returns:
@@ -251,10 +257,14 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         ## 本次活动使用的配置文件名：check() 里确定，prepare() 复用
         self.effective_config_name: str | None = None
         ## log_box：任务节点采集（受「推送任务节点详情」开关控制，关闭时不创建）
-        self.log_collect: LogCollect | None = None
+        self._log_source: log_source.LogSource | None = None
+        self._log_pipeline: log_box.LogPipeline | None = None
+        self._log_user: UserItem | None = None
+        self._log_failed = False
+        self._log_close_task: asyncio.Task[None] | None = None
         self.script_log_path: Path | None = None
         self.emulator_adb_address: str = ""
-        ## 本用户的开始时刻，用于统计信息通知
+        ## 本账号的开始时刻，用于统计信息通知
         self.user_start_time = datetime.now()
 
         self._resolve_paths()
@@ -279,7 +289,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
     async def _resolve_effective_config_name(self) -> str:
         """决定本次运行使用哪份 BAAH 配置文件。
 
-        只看用户配置里的 ``Info.ConfigName``：活动相关的那份「换配置文件」逻辑已经
+        只看账号配置里的 ``Info.ConfigName``：活动相关的那份「换配置文件」逻辑已经
         拆掉，用哪份配置不再随时间变化。
 
         Returns:
@@ -299,20 +309,20 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         return self.effective_config_name
 
     async def check(self) -> str:
-        """校验 BAAH 运行所需的路径与用户配置"""
+        """校验 BAAH 运行所需的路径与账号配置"""
 
         if not self.baah_path.is_file():
-            self.cur_user_item.status = "异常"
-            return "未找到 BAAH 主程序, 请检查脚本配置中的主程序路径设置！"
+            await self.cur_user_item.set_state(status="异常")
+            return "未找到 BAAH 主程序, 请检查托管配置中的主程序路径设置！"
 
         try:
             config_name = await self._resolve_effective_config_name()
         except ValueError as e:
-            self.cur_user_item.status = "异常"
-            return f"{e}, 请在用户配置中填写 BAAH 配置文件名称！"
+            await self.cur_user_item.set_state(status="异常")
+            return f"{e}, 请在账号配置中填写 BAAH 配置文件名称！"
 
         if not resolve_user_config_path(self.config_dir, config_name).is_file():
-            self.cur_user_item.status = "异常"
+            await self.cur_user_item.set_state(status="异常")
             return (
                 f"未找到 BAAH 配置文件 {config_name}.json, "
                 "请先在 BAAH 界面中创建同名配置！"
@@ -340,12 +350,15 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
 
         ## 配置托管总开关：关闭时照常启动 BAAH，但不改动它的任何配置文件
         self.if_manage_config = bool(self.script_config.Script.IfManageConfig)
-        ## BAAH 没有用户快速配置面板，模拟器等托管项只受脚本级总开关控制。
+        ## BAAH 没有账号覆写常规配置面板，模拟器等托管项只受托管级总开关控制。
         ## 推送任务节点详情开关：关闭时**不创建 log_box**（不读日志、不匹配），
-        ## 该用户 push_log 保持为空，报告自然不含 BAAH 的任务节点；任务日志记录
+        ## 该账号 push_log 保持为空，报告自然不含 BAAH 的任务节点；任务日志记录
         ## 与结果判定都不受它影响，照常进行
         self.push_log_enabled = bool(self.script_config.Script.PushLogEnabled)
-        self.log_collect = None
+        self._log_source = None
+        self._log_pipeline = None
+        self._log_user = None
+        self._log_close_task = None
 
         ## 配置文件名在 check() 里已解析并缓存，这里复用同一结果
         config_name = await self._resolve_effective_config_name()
@@ -356,7 +369,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
 
         self.user_start_time = datetime.now()
 
-        ## 每日重置：跨天后代理次数归零，用户标签里的「任务」状态才会重新变成
+        ## 每日重置：跨天后代理次数归零，账号标签里的「任务」状态才会重新变成
         ## 「未代理」（通用脚本同一套口径）
         curdate = datetime.now(tz=UTC4).strftime("%Y-%m-%d")
         if self.cur_user_config.Data.LastProxyDate.strftime("%Y-%m-%d") != curdate:
@@ -373,39 +386,41 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 type=protocol.TASK_NOTICE,
                 data=WSTaskNoticeData(
                     level="error",
-                    message=f"用户 {self.cur_user_item.name} 检查未通过: {self.check_result}",
+                    message=f"账号 {self.cur_user_item.name} 检查未通过: {self.check_result}",
                 ),
             )
             return
 
         await self.prepare()
 
-        logger.info(f"开始代理用户: {self.cur_user_uid}")
-        self.cur_user_item.status = "运行"
+        logger.info(f"开始代理账号: {self.cur_user_uid}")
+        await self.cur_user_item.set_state(status="运行")
 
         for i in range(self.script_config.Run.RunTimesLimit):
             if self.run_book:
                 break
 
             logger.info(
-                f"用户 {self.cur_user_item.name} - 尝试次数: {i + 1}/{self.script_config.Run.RunTimesLimit}"
+                f"账号 {self.cur_user_item.name} - 尝试次数: {i + 1}/{self.script_config.Run.RunTimesLimit}"
             )
             self.log_start_time = datetime.now().astimezone()
             self.log_start_at = time.monotonic()
             self.cur_user_log = LogRecord()
-            self.cur_user_item.add_log_record(self.log_start_time, self.cur_user_log)
+            self.cur_user_log = await self.cur_user_item.add_log_record(
+                self.log_start_time, self.cur_user_log
+            )
 
             await self.run_once()
 
             if self.cur_user_log.status == "Success!":
                 self.run_book = True
-                self.cur_user_item.status = "完成"
-                logger.success(f"用户: {self.cur_user_uid} - BAAH 完成代理任务")
+                await self.cur_user_item.set_state(status="完成")
+                logger.success(f"账号: {self.cur_user_uid} - BAAH 完成代理任务")
                 break
 
-            self.cur_user_item.status = "异常"
+            await self.cur_user_item.set_state(status="异常")
             logger.warning(
-                f"用户: {self.cur_user_uid} - 代理任务异常: {self.cur_user_log.status}"
+                f"账号: {self.cur_user_uid} - 代理任务异常: {self.cur_user_log.status}"
             )
             await asyncio.sleep(3)
 
@@ -419,10 +434,10 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         if self.emulator_manager is None:
             return True
 
-        self.script_info.log = "正在启动模拟器"
+        await self.script_info.set_log("正在启动模拟器")
         ## 状态必须落在后端既有枚举（等待/运行/完成/异常）里：调度台与前端
         ## 都用 `=== '运行'` 判断任务是否在跑，自造后缀会让这些比较全部失效
-        self.cur_user_item.status = "运行"
+        await self.cur_user_item.set_state(status="运行")
 
         try:
             device_info = await self.emulator_manager.open(
@@ -464,7 +479,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         }
 
     def _plan_stage_runtime_values(self) -> dict[str, Any]:
-        """按用户选的关卡计划表覆盖 BAAH 的五类非活动关卡配置。
+        """按账号选的关卡计划表覆盖 BAAH 的五类非活动关卡配置。
 
         ``Info.StageMode`` 为 ``Fixed`` 时**一个字节都不动**，用户在 BAAH 界面里自己配的
         多天轮换原样保留；选了计划表才用计划表当天那一格的 key 覆盖。
@@ -543,8 +558,10 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         if not bool(self.cur_user_config.Info.IfEventFirst):
             return self._plan_stage_runtime_values()
 
-        line_type: BlueArchiveLineType = self.cur_user_config.Info.ActivityLineType
-        running = await has_running_activity(line_type)
+        line_type: _tool_bluearchive_activity.BlueArchiveLineType = (
+            self.cur_user_config.Info.ActivityLineType
+        )
+        running = await _tool_bluearchive_activity.has_running_activity(line_type)
         if running is None:
             logger.warning("未取到碧蓝档案活动排期, 本次沿用计划表或 BAAH 原生配置")
             return self._plan_stage_runtime_values()
@@ -588,9 +605,13 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         最后无论成功失败都恢复托管配置。
         """
 
-        # 不同 MAS 托管可指向同一安装；软件配置也共享，按真实安装目录串行。
-        async with directory_lock(self.root_path.resolve()):
+        # manager 持有从更新准备到全体账号收尾的目录锁；独立调用的
+        # AutoProxyTask 仍然自己获取锁，避免同一 BAAH 安装中的配置被并发写入。
+        if getattr(self, "directory_reserved", False):
             await self._run_once_locked()
+        else:
+            async with _utils_update_files.directory_lock(self.root_path.resolve()):
+                await self._run_once_locked()
 
     async def _run_once_locked(self) -> None:
         """持有安装目录锁时执行，归档、读取和最终还原均不与其他任务交错。"""
@@ -600,7 +621,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         if not await self._ensure_emulator_online():
             return
 
-        ## 运行前归档该用户的 BAAH 配置（按用户分桶，指纹去重，失败不阻断
+        ## 运行前归档该账号的 BAAH 配置（按账号分桶，指纹去重，失败不阻断
         ## 任务）：锁内归档，确保不会把另一个任务的托管取值当成用户原配置。
         from .tools.backup_archive import archive_native_backup
 
@@ -613,7 +634,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 "BAAH 运行前配置归档失败，已跳过（不阻断任务）"
             )
 
-        ## 关卡计划表与活动关优先是用户在用户页单独打开的开关，与「托管 BAAH
+        ## 关卡计划表与活动关优先是用户在账号页单独打开的开关，与「托管 BAAH
         ## 运行配置」无关：托管没开时它们照样要在本次运行生效。两者都只在这一次
         ## 运行里成立，所以仍然走托管项写盘、跑完由 restore_managed_config 还原
         runtime_values = await self._stage_runtime_values()
@@ -646,7 +667,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
             ## 放在 finally 里则是因为 BAAH 每次运行各有自己的日志文件，采集
             ## 会话必须随着本次运行一起收尾（close 幂等）
             try:
-                self._close_log_collect()
+                await self._close_log_collect()
             finally:
                 await self._restore_managed_config()
 
@@ -690,7 +711,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
             await self.handle_pre_script_error("启动 BAAH 进程失败", e)
             return
 
-        self.script_info.log = "正在等待 BAAH 日志文件生成"
+        await self.script_info.set_log("正在等待 BAAH 日志文件生成")
         log_path: Path | None = None
         wait_started_at = time.monotonic()
         deadline = wait_started_at + _LOG_FILE_WAIT_SECONDS
@@ -700,7 +721,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 break
             ## 状态带上已等待秒数：否则界面在整个等待窗口里都是一句静止的
             ## 文案，用户无法区分「正在等」与「已经卡死」
-            self.script_info.log = (
+            await self.script_info.set_log(
                 f"正在等待 BAAH 日志文件生成（已等待 "
                 f"{int(time.monotonic() - wait_started_at)} 秒）"
             )
@@ -717,7 +738,9 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         self._start_log_collect()
         ## 定位成功后立刻改写状态：日志监控要等 BAAH 写出首批日志行才会回调，
         ## 不改写的话界面会继续停在「正在等待日志文件生成」，看起来像没进展
-        self.script_info.log = f"已定位 BAAH 日志文件 {log_path.name}, 正在读取日志"
+        await self.script_info.set_log(
+            f"已定位 BAAH 日志文件 {log_path.name}, 正在读取日志"
+        )
 
         ## 时间戳区间按首行实际排版推算；监控器也在这里才构造，让它补齐 %M:%S
         ## 缺失小时所用的基准落在日志真正出现之后，跨整点时不会把首行算成上个小时
@@ -780,43 +803,20 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         在报告里重复出现，而报告要呈现的是最终一次运行的流程。
         """
 
-        self.cur_user_item.push_log.clear()
+        self.user_state(self.cur_user_item).push_log.clear()
         if not self.push_log_enabled or self.script_log_path is None:
             return
 
-        self.log_collect = log_box.get_collect(
-            paths=[self.script_log_path],
-            sink=self._append_push_log,
-            start_from_end=True,
+        self._prepare_log_details(
+            self.script_log_path,
+            mode=self.user_state(self.cur_user_item).push_log_mode,
+            enabled=self.push_log_enabled,
+            rotated_name=None,
         )
-        self.log_collect.open()
-        for rule in BAAH_PUSH_RULES:
-            self.log_collect.collect(*rule)
 
-    def _append_push_log(self, log_type: str, text: str, ts: float) -> None:
-        """sink：把 log_box 采集结果写入当前用户的推送日志（供调度器聚合到报告）"""
-
-        append_push_log(self.cur_user_item, log_type, text, ts)
-
-    def _close_log_collect(self) -> None:
-        """结束采集会话：冲刷本次运行剩余日志、解析任务节点并写入推送日志。
-
-        采集失败时既记日志也写入报告，避免节点详情缺失却仍呈现为正常结果；
-        ``close`` 幂等，收尾与异常路径都可以重复调用，未创建会话时直接返回。
-        """
-
-        if self.log_collect is None:
-            return
-
-        try:
-            self.log_collect.close(baah_resolve)
-        except Exception:
-            logger.opt(exception=True).warning(
-                "BAAH log_box 收尾推送失败（baah_resolve）"
-            )
-            self.cur_user_item.push_log.append(
-                (LogType.NORMAL, "⚠️ 节点采集失败", time.time())
-            )
+    async def _close_log_collect(self) -> None:
+        """本轮与崩溃兜底共用幂等收尾，返回前节点已交付。"""
+        await self._close_log_details()
 
     async def check_log(self, log_content: list[str], latest_time: datetime) -> None:
         """日志回调：判定本次运行的结果"""
@@ -824,24 +824,24 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         log = "".join(log_content)
         ## 日志内容始终写入任务记录：结果判定与任务记录都是基础能力，
         ## 与「是否推送任务节点详情」无关，开关只决定要不要采集节点
-        self.cur_user_log.content = log_content
-        self.script_info.log = log
+        await self.cur_user_log.set_state(content=log_content)
+        await self.script_info.set_log(log)
 
         if self.success_log.search(log) is not None:
-            self.cur_user_log.status = "Success!"
+            await self.cur_user_log.set_state(status="Success!")
         elif self.is_log_stalled(
             latest_time, minutes=self.script_config.Run.RunTimeLimit
         ):
-            self.cur_user_log.status = "脚本进程超时"
+            await self.cur_user_log.set_state(status="脚本进程超时")
         elif self.error_log.search(log) is not None:
-            self.cur_user_log.status = "BAAH 运行出错"
+            await self.cur_user_log.set_state(status="BAAH 运行出错")
         elif (
             self.process_manager is not None and await self.process_manager.is_running()
         ):
-            self.cur_user_log.status = "BAAH 正常运行中"
+            await self.cur_user_log.set_state(status="BAAH 正常运行中")
         else:
             ## 进程已退出但未命中成功标记：不能确认任务完成
-            self.cur_user_log.status = "BAAH 在完成任务前退出"
+            await self.cur_user_log.set_state(status="BAAH 在完成任务前退出")
 
         logger.debug(f"BAAH 日志分析结果: {self.cur_user_log.status}")
         if self.cur_user_log.status != "BAAH 正常运行中":
@@ -857,7 +857,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         try:
             logger.info(f"中止 BAAH 进程: {self.baah_path}")
             await self.process_manager.kill()
-            await System.kill_process(self.baah_path)
+            await process.kill_process(self.baah_path)
         except Exception as e:
             logger.opt(exception=True).warning(f"中止 BAAH 进程失败: {e}")
 
@@ -867,7 +867,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         """处理运行前的准备阶段错误"""
 
         if e is None:
-            logger.warning(f"用户: {self.cur_user_uid} - {error_message}")
+            logger.warning(f"账号: {self.cur_user_uid} - {error_message}")
             await Publisher.send(
                 id=self.task_info.task_id,
                 type=protocol.TASK_NOTICE,
@@ -875,7 +875,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
             )
         else:
             logger.opt(exception=True).warning(
-                f"用户: {self.cur_user_uid} - {error_message}: {e}"
+                f"账号: {self.cur_user_uid} - {error_message}: {e}"
             )
             await Publisher.send(
                 id=self.task_info.task_id,
@@ -883,15 +883,15 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 data=WSTaskNoticeData(level="error", message=f"{error_message}: {e}"),
             )
 
-        self.cur_user_log.content = [f"{error_message}, 无日志记录"]
-        self.cur_user_log.status = error_message
+        await self.cur_user_log.set_state(content=[f"{error_message}, 无日志记录"])
+        await self.cur_user_log.set_state(status=error_message)
 
         await self.kill_managed_process()
 
-        await self.task_info.local_notifier.send_notice(
+        await Notify.send_notice(
             LocalNotice(
-                title="用户自动代理出现异常！",
-                message=f"用户 {self.cur_user_item.name} 自动代理时{error_message}",
+                title="账号自动代理出现异常！",
+                message=f"账号 {self.cur_user_item.name} 自动代理时{error_message}",
                 ticker=f"{self.cur_user_item.name}的自动代理出现异常",
                 duration_seconds=3,
             )
@@ -901,10 +901,10 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         """运行结束后的收尾工作"""
 
         if self.check_result != "Pass":
-            self.cur_user_item.status = "异常"
+            await self.cur_user_item.set_state(status="异常")
             return
 
-        self.task_info.begin_user_history_capture(
+        self.history.begin_user_history_capture(
             self.script_info,
             self.cur_user_item,
             failed=bool(self.cur_user_item.log_record)
@@ -921,7 +921,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
 
         if self.run_book:
             ## 与通用脚本同一套口径：当天首次成功才递减剩余天数，代理次数始终累加。
-            ## 不更新的话用户标签会一直停在「任务：未代理」、剩余天数也不减
+            ## 不更新的话账号标签会一直停在「任务：未代理」、剩余天数也不减
             if (
                 self.cur_user_config.Data.ProxyTimes == 0
                 and self.cur_user_config.Info.RemainedDay != -1
@@ -944,7 +944,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 and log_item is self.cur_user_log
                 and log_item.status == "未开始监看日志"
             ):
-                log_item.status = "任务被用户手动中止"
+                await log_item.set_state(status="任务被用户手动中止")
 
             was_cancelled = (
                 self.stopped_manually
@@ -952,9 +952,9 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
                 and log_item.status == "任务被用户手动中止"
             )
             if len(log_item.content) == 0:
-                log_item.content = ["未捕获到任何日志内容"]
+                await log_item.set_state(content=["未捕获到任何日志内容"])
                 if not was_cancelled:
-                    log_item.status = "未捕获到日志"
+                    await log_item.set_state(status="未捕获到日志")
 
             history_records.append(
                 HistoryWrite(
@@ -974,45 +974,19 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
             )
 
         if history_records:
-            try:
-                attachments = await self.task_info.collect_user_history_attachments(
-                    self.script_info, self.cur_user_item
-                )
-                history_records[-1].attachments.extend(attachments)
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "收集用户历史附件失败，继续保存日志与执行结果"
-                )
-            try:
-                for record in history_records:
-                    try:
-                        await history_store.record(record)
-                    except Exception as error:
-                        logger.opt(exception=True).warning(f"保存历史失败：{error}")
-                        try:
-                            await Publisher.send(
-                                id=self.task_info.task_id,
-                                type=protocol.TASK_NOTICE,
-                                data=WSTaskNoticeData(
-                                    level="warning",
-                                    message=f"历史记录保存失败：{error}",
-                                ),
-                            )
-                        except Exception:
-                            logger.opt(exception=True).warning(
-                                "发送历史保存失败提示时出现异常"
-                            )
-            finally:
-                await self.task_info.discard_user_history_capture(
-                    self.script_info, self.cur_user_item
-                )
+            await self.history.save_user_history(
+                history_records,
+                script=self.script_info,
+                user=self.cur_user_item,
+                log_warning=logger.opt(exception=True).warning,
+            )
 
         await self._push_statistic()
 
     async def _push_statistic(self) -> None:
-        """推送本用户的统计信息通知。
+        """推送本账号的统计信息通知。
 
-        渠道由该用户的 ``Notify`` 配置决定（邮件 / Server 酱 / 自定义 Webhook），
+        渠道由该账号的 ``Notify`` 配置决定（邮件 / Server 酱 / 自定义 Webhook），
         未开启通知时整条链路直接返回，不发任何内容。
         """
 
@@ -1031,7 +1005,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
         )
 
         try:
-            await self.task_info.notifications.push_statistics_report(
+            await Notify.push_statistics_report(
                 payload=build_script_statistics_payload(
                     title=title, message=statistics, result_label="BAAH 执行结果"
                 ),
@@ -1044,7 +1018,7 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
     async def on_crash(self, e: Exception):
         """任务异常时的清理"""
 
-        self.cur_user_item.status = "异常"
+        await self.cur_user_item.set_state(status="异常")
         logger.opt(exception=True).warning(f"BAAH 任务出现异常: {e}")
 
         try:
@@ -1066,10 +1040,86 @@ class AutoProxyTask(ScriptAutoProxyBase[BAAHConfig, BAAHUserConfig]):
             )
 
         ## 异常可能发生在 run_once 的 finally 之前，这里兜底收尾采集（close 幂等）
-        self._close_log_collect()
+        await self._close_log_collect()
 
         await Publisher.send(
             id=self.task_info.task_id,
             type=protocol.TASK_NOTICE,
             data=WSTaskNoticeData(level="error", message=f"BAAH 任务出现异常: {e}"),
         )
+
+    def _prepare_log_details(
+        self, path: Path, *, mode: str, enabled: bool, rotated_name: str | None
+    ) -> None:
+        """本专项固定来源与账号；读取和交付时机由自身生命周期控制。"""
+        self._log_user = self.cur_user_item
+        self.user_state(self._log_user).push_log_mode = mode
+        self._log_source = None
+        self._log_pipeline = None
+        self._log_close_task = None
+        self._log_failed = False
+        if not enabled:
+            return
+        try:
+            pipeline = log_box.LogPipeline()
+
+            for rule in _push_log.BAAH_PUSH_RULES:
+                pipeline.add_rule(*rule)
+            pipeline.postprocessors.append(_push_log.baah_resolve)
+            source = log_source.LogSource(
+                path, start_from_end=True, rotated_name=rotated_name
+            )
+            source.open()
+            self._log_source = source
+            self._log_pipeline = pipeline
+        except Exception:
+            self._log_failed = True
+            logger.opt(exception=True).warning("BAAH 节点采集初始化失败")
+
+    async def _close_log_details(self) -> None:
+        """本专项只交付一次；取消先等待交付完成再继续传播。"""
+        if self._log_user is None:
+            return
+        if self._log_close_task is None:
+            self._log_close_task = asyncio.create_task(self._collect_log_details())
+        cancelled = None
+        while not self._log_close_task.done():
+            try:
+                await asyncio.shield(self._log_close_task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        self._log_close_task.result()
+        if cancelled is not None:
+            raise cancelled
+
+    async def _collect_log_details(self) -> None:
+        user = self._log_user
+        source = self._log_source
+        pipeline = self._log_pipeline
+        if user is None or (source is None and not self._log_failed):
+            return
+        if not self._log_failed:
+            try:
+                assert source is not None and pipeline is not None
+
+                def read():
+                    for line in source.read_new():
+                        pipeline.feed(line, timestamp=time.time())
+                    return pipeline.finish()
+
+                entries = await asyncio.to_thread(read)
+                for entry in entries:
+                    await self.user_state(user).append_push_log(
+                        (entry.log_type, entry.text, entry.timestamp)
+                    )
+            except Exception:
+                self._log_failed = True
+                logger.opt(exception=True).warning("节点采集或交付失败")
+
+        if self._log_failed:
+            try:
+                await self.user_state(user).append_push_log(
+                    (LOG_TYPE_NORMAL, "⚠️ 节点采集失败", time.time())
+                )
+            except Exception:
+                logger.opt(exception=True).warning("节点采集失败提示无法交付")

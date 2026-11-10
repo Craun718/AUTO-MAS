@@ -1,9 +1,13 @@
 <template>
-  <a-card class="plan-config-card" :class="{ 'plan-config-compact': compact }" :bordered="false">
+  <a-card
+    class="plan-config-card app-page-surface"
+    :class="{ 'plan-config-compact': compact }"
+    :bordered="false"
+  >
     <template #title>
       <div class="plan-title-container">
         <div v-if="!isEditingPlanName" class="plan-title-display">
-          <span class="plan-title-text">{{ currentPlanName || t('plan.configTitle') }}</span>
+          <span class="plan-title-text">{{ currentPlanName || t('core.plan.configTitle') }}</span>
           <a-button
             type="text"
             size="small"
@@ -19,7 +23,7 @@
           <a-input
             ref="planNameInputRef"
             :value="currentPlanName"
-            :placeholder="t('plan.namePlaceholder')"
+            :placeholder="t('core.plan.namePlaceholder')"
             class="plan-title-input"
             :maxlength="50"
             @update:value="$emit('update:current-plan-name', $event)"
@@ -31,20 +35,20 @@
     </template>
     <template #extra>
       <a-space :wrap="compact">
-        <span class="mode-label">{{ t('plan.modeLabel') }}</span>
+        <span class="mode-label">{{ t('core.plan.modeLabel') }}</span>
         <a-segmented
           :value="currentMode"
           :disabled="disabled"
           :options="[
-            { label: t('plan.modeAll'), value: 'ALL' },
-            { label: t('plan.modeWeekly'), value: 'Weekly' },
-            { label: t('plan.modeRotate'), value: 'Rotate' },
+            { label: t('core.plan.modeAll'), value: 'ALL' },
+            { label: t('core.plan.modeWeekly'), value: 'Weekly' },
+            { label: t('core.plan.modeRotate'), value: 'Rotate' },
           ]"
           @change="handleModeChange"
         />
         <!-- 只有多天轮换用得上这个天数，别的模式下摆出来会让人以为周计划也按它排 -->
         <template v-if="currentMode === 'Rotate'">
-          <span class="mode-label">{{ t('plan.rotateDaysLabel') }}</span>
+          <span class="mode-label">{{ t('core.plan.rotateDaysLabel') }}</span>
           <a-input-number
             :value="rotateDays"
             :disabled="disabled"
@@ -57,12 +61,12 @@
         </template>
         <!-- 只给提供了简化视图的类型显示这个切换，避免出现点了没反应的控件 -->
         <template v-if="supportsSimpleView">
-          <span class="view-label">{{ t('plan.viewLabel') }}</span>
+          <span class="view-label">{{ t('core.plan.viewLabel') }}</span>
           <a-segmented
             :value="viewMode"
             :options="[
-              { label: t('plan.viewConfig'), value: 'config' },
-              { label: t('plan.viewSimple'), value: 'simple' },
+              { label: t('core.plan.viewConfig'), value: 'config' },
+              { label: t('core.plan.viewSimple'), value: 'simple' },
             ]"
             @change="$emit('update:view-mode', $event)"
           />
@@ -134,12 +138,6 @@ const handleRotateDaysChange = (value: number | string | null) => {
 </script>
 
 <style scoped>
-.plan-config-card {
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-  border-radius: 12px;
-  border: 1px solid var(--ant-color-border-secondary);
-}
-
 .mode-label,
 .view-label {
   color: var(--ant-color-text-secondary);
@@ -156,19 +154,12 @@ const handleRotateDaysChange = (value: number | string | null) => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
 }
 
 .plan-title-display {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.plan-title-text {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--ant-color-text);
 }
 
 .plan-edit-btn {
@@ -187,25 +178,6 @@ const handleRotateDaysChange = (value: number | string | null) => {
   border-radius: 8px;
   overflow: hidden;
   /* border: 1px solid var(--ant-color-border-secondary); */
-}
-
-/* 深度样式 */
-.plan-config-card :deep(.ant-card-head) {
-  border-bottom: 1px solid var(--ant-color-border-secondary);
-  padding: 16px 24px;
-}
-
-.plan-config-card :deep(.ant-card-head-title) {
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.plan-config-compact .plan-title-container {
-  margin-bottom: 0;
-}
-
-.plan-config-compact :deep(.ant-card-head) {
-  padding: 12px 24px;
 }
 
 .plan-config-compact :deep(.ant-card-head-wrapper) {

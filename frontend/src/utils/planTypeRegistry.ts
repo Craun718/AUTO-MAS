@@ -10,6 +10,7 @@ type PlanCreateType = PlanCreateIn.type
 export type PlanConfigData = PlanGetOut['data'][string]
 
 export const PLAN_CONFIG_TYPES = {
+  UNIVERSAL: PlanIndexItem.type.UNIVERSAL_PLAN_CONFIG,
   MAA: PlanIndexItem.type.MAA_PLAN_CONFIG,
   MAA_END: PlanIndexItem.type.MAA_END_PLAN_CONFIG,
   BAAH: PlanIndexItem.type.BAAHPLAN_CONFIG,
@@ -47,10 +48,22 @@ interface PlanTypeDescriptor {
 // ==================== 注册表 ====================
 
 export const PLAN_TYPE_REGISTRY: Record<PlanConfigType, PlanTypeDescriptor> = {
+  [PLAN_CONFIG_TYPES.UNIVERSAL]: {
+    configType: PLAN_CONFIG_TYPES.UNIVERSAL,
+    createType: PlanCreateIn.type.UNIVERSAL_PLAN,
+    displayNameKey: 'core.plan.type.universal',
+    defaultName: '新通用脚本计划表',
+    selectorTag: '通用',
+    reloadAfterSave: false,
+    supportsSimpleView: false,
+    tableComponent: defineAsyncComponent(
+      () => import('@/views/plan/tables/UniversalPlanTable.vue')
+    ),
+  },
   [PLAN_CONFIG_TYPES.MAA]: {
     configType: PLAN_CONFIG_TYPES.MAA,
     createType: PlanCreateIn.type.MAA_PLAN,
-    displayNameKey: 'plan.type.maa',
+    displayNameKey: 'core.plan.type.maa',
     // defaultName 会被写进计划名，并被 plan/index.vue 拿来判断“还是默认名”，保持中文
     defaultName: '新 MAA 计划表',
     selectorTag: 'MAA',
@@ -61,7 +74,7 @@ export const PLAN_TYPE_REGISTRY: Record<PlanConfigType, PlanTypeDescriptor> = {
   [PLAN_CONFIG_TYPES.MAA_END]: {
     configType: PLAN_CONFIG_TYPES.MAA_END,
     createType: PlanCreateIn.type.MAA_END_PLAN,
-    displayNameKey: 'plan.type.maaEnd',
+    displayNameKey: 'core.plan.type.maaEnd',
     defaultName: '新 MaaEnd 计划表',
     selectorTag: 'MaaEnd',
     reloadAfterSave: false,
@@ -71,7 +84,7 @@ export const PLAN_TYPE_REGISTRY: Record<PlanConfigType, PlanTypeDescriptor> = {
   [PLAN_CONFIG_TYPES.BAAH]: {
     configType: PLAN_CONFIG_TYPES.BAAH,
     createType: PlanCreateIn.type.BAAHPLAN,
-    displayNameKey: 'plan.type.baah',
+    displayNameKey: 'core.plan.type.baah',
     // defaultName 会被写进计划名，并被 plan/index.vue 拿来判断“还是默认名”，保持中文
     defaultName: '新 BAAH 计划表',
     selectorTag: 'BAAH',
@@ -83,7 +96,7 @@ export const PLAN_TYPE_REGISTRY: Record<PlanConfigType, PlanTypeDescriptor> = {
   [PLAN_CONFIG_TYPES.MSS]: {
     configType: PLAN_CONFIG_TYPES.MSS,
     createType: PlanCreateIn.type.MSSPLAN,
-    displayNameKey: 'plan.type.mss',
+    displayNameKey: 'core.plan.type.mss',
     // 同上：defaultName 会写进计划名，并被 plan/index.vue 拿来判断“还是默认名”，保持中文
     defaultName: '新 MSS 计划表',
     selectorTag: 'MSS',

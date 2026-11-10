@@ -2,7 +2,7 @@
   <!-- 加载状态 -->
   <div>
     <div v-if="loading" class="loading-container">
-      <a-spin size="large" :tip="t('plan.loading')" />
+      <a-spin size="large" :tip="t('core.plan.loading')" />
     </div>
 
     <!-- 主要内容 -->
@@ -11,22 +11,12 @@
       <PlanHeader
         :plan-list="planList"
         :active-plan-id="activePlanId"
+        :creating="planOperationPending"
         @add-plan="handleAddPlan"
         @remove-plan="handleRemovePlan"
       />
 
-      <!-- 空状态 -->
-      <div v-if="!planList.length || !currentPlanData" class="empty-state">
-        <div class="empty-content">
-          <div class="empty-image-container">
-            <img src="@/assets/NoData.png" :alt="t('plan.noData')" class="empty-image" />
-          </div>
-          <div class="empty-text-content">
-            <h3 class="empty-title">{{ t('plan.emptyTitle') }}</h3>
-            <p class="empty-description">{{ t('plan.emptyDesc') }}</p>
-          </div>
-        </div>
-      </div>
+      <PlanEmptyState v-if="!planList.length || !currentPlanData" />
 
       <!-- 计划内容 -->
       <div v-else class="plans-content">
@@ -102,6 +92,7 @@ import {
 } from '@/utils/planTypeRegistry'
 import { PLAN_ROTATE_DAYS_DEFAULT, clampRotateDays, type PlanMode } from '@/utils/planDays'
 import PlanHeader from './components/PlanHeader.vue'
+import PlanEmptyState from './components/PlanEmptyState.vue'
 import PlanSelector from './components/PlanSelector.vue'
 import PlanConfig from './components/PlanConfig.vue'
 
@@ -210,11 +201,15 @@ const applyLocalPlanChange = (planId: string, path: string, value: any) => {
   }
 }
 
-const handleAddPlan = async (planType: PlanConfigType = DEFAULT_PLAN_CONFIG_TYPE) => {
+const handleAddPlan = async (
+  planType: PlanConfigType = DEFAULT_PLAN_CONFIG_TYPE,
+  owner?: { scriptId: string }
+) => {
   if (planOperationPending.value || !canLeaveTable()) return
   planOperationPending.value = true
   try {
-    const response = await createPlan(planType)
+    const response = await createPlan(planType, owner)
+    if (response.code !== 200) throw new Error(response.message)
     const uniqueName = getDefaultPlanName(planType)
     const newPlan: PlanListItem = { id: response.planId, name: uniqueName, type: planType }
     planDataMap.value = {
@@ -232,7 +227,7 @@ const handleAddPlan = async (planType: PlanConfigType = DEFAULT_PLAN_CONFIG_TYPE
     // 如果生成的名称包含数字，说明有重名，提示用户
     if (uniqueName.match(/\s\d+$/)) {
       message.info(
-        t('plan.toast.createdHint', {
+        t('core.plan.toast.createdHint', {
           type: t(getPlanTypeLabelKey(planType)),
           name: uniqueName,
         }),
@@ -240,7 +235,7 @@ const handleAddPlan = async (planType: PlanConfigType = DEFAULT_PLAN_CONFIG_TYPE
       )
     } else {
       message.success(
-        t('plan.toast.created', {
+        t('core.plan.toast.created', {
           type: t(getPlanTypeLabelKey(planType)),
           name: uniqueName,
         })
@@ -417,7 +412,9 @@ const renamePlan = async (planId: string, newName: string): Promise<boolean> => 
   const validation = validatePlanName(newName, existingNames, plan.name)
 
   if (!validation.isValid) {
-    message.error(validation.messageKey ? t(validation.messageKey) : t('plan.toast.nameInvalid'))
+    message.error(
+      validation.messageKey ? t(validation.messageKey) : t('core.plan.toast.nameInvalid')
+    )
     return false
   }
 
@@ -528,7 +525,7 @@ const initPlans = async () => {
   try {
     const response = await getPlans()
     if (response.code !== 200) {
-      throw new Error(response.message || t('plan.toast.fetchFailed'))
+      throw new Error(response.message || t('core.plan.toast.fetchFailed'))
     }
 
     const nextPlanDataMap: Record<string, PlanConfigData> = {}
@@ -625,108 +622,9 @@ onMounted(() => {
 }
 
 /* 空状态样式 */
-.empty-state {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 500px;
-  padding: 60px 20px;
-  background: var(--ant-color-fill-quaternary);
-  border: 1px solid var(--ant-color-border-secondary);
-  border-radius: 12px;
-  margin: 20px 0;
-}
-
-.empty-content {
-  text-align: center;
-  max-width: 480px;
-  animation: fadeInUp 0.8s ease-out;
-}
-
-.empty-image-container {
-  position: relative;
-  margin-bottom: 32px;
-  display: inline-block;
-}
-
-.empty-image-container::before {
-  content: '';
-  position: absolute;
-  top: -20px;
-  left: -20px;
-  right: -20px;
-  bottom: -20px;
-  background: radial-gradient(circle, var(--ant-color-primary-bg) 0%, transparent 70%);
-  border-radius: 50%;
-  animation: pulse 3s ease-in-out infinite;
-}
-
-.empty-image {
-  max-width: 200px;
-  height: auto;
-  opacity: 0.9;
-  filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.1));
-  transition: all 0.3s ease;
-  position: relative;
-  z-index: 1;
-}
-
-.empty-image:hover {
-  transform: translateY(-4px);
-  filter: drop-shadow(0 12px 32px rgba(0, 0, 0, 0.15));
-}
-
-.empty-text-content {
-  margin-top: 16px;
-}
-
-.empty-title {
-  font-size: 24px;
-  font-weight: 600;
-  color: var(--ant-color-text);
-  margin: 0 0 12px 0;
-  background: linear-gradient(135deg, var(--ant-color-text), var(--ant-color-text-secondary));
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-}
-
-.empty-description {
-  font-size: 16px;
-  color: var(--ant-color-text-secondary);
-  line-height: 1.6;
-  margin: 0;
-  opacity: 0.8;
-}
-
-@keyframes fadeInUp {
-  from {
-    opacity: 0;
-    transform: translateY(30px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 0.6;
-    transform: scale(1);
-  }
-
-  50% {
-    opacity: 0.8;
-    transform: scale(1.05);
-  }
-}
-
 .plans-content {
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: var(--app-page-content-gap);
 }
 </style>

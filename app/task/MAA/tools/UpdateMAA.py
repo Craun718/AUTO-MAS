@@ -23,13 +23,14 @@ import asyncio
 import json
 from pathlib import Path
 
-from app.services import System
-from app.utils import ProcessRunner, get_logger
-from app.utils.io import read_file, write_file
+from app.utils import ProcessRunner, get_logger, process
+from app.utils import io as _utils_io
 
 from ..base_preset import ensure_maa_default_configuration
+from .guide import MAA_GUIDE_SKIP_VALUES
 from .native_config import maa_scheme_name
 from .resource_update import _wait_for_cleanup
+from .update_config import restore_maa_update_config, write_maa_update_config
 
 logger = get_logger("MAA 更新工具")
 _UPDATER_TIMEOUT = 120  # 秒，超时保留原生备份，待官方更新结束后由用户恢复
@@ -39,19 +40,19 @@ class MaaUpdaterRunningError(RuntimeError):
     """更新相关进程未能退出，不能恢复配置或启动新的托管任务。"""
 
 
-async def update_maa(maa_path: Path):
+async def update_maa(maa_path: Path, *, snapshot_path: Path, script_id: str):
     """更新 MAA 主程序"""
 
     # NEW: Update.UpdatePackage 优先生效
     try:
-        new_set = read_file(maa_path / "config/gui.new.json")
+        new_set = _utils_io.read_file(maa_path / "config/gui.new.json")
         maa_update_package = new_set.get("Update", {}).get("UpdatePackage", "")
     except json.JSONDecodeError:
         maa_update_package = ""
     # OLD: Global.VersionUpdate.package
     if not maa_update_package:
         try:
-            old_set = read_file(maa_path / "config/gui.json")
+            old_set = _utils_io.read_file(maa_path / "config/gui.json")
             maa_update_package = old_set.get("Global", {}).get(
                 "VersionUpdate.package", ""
             )
@@ -61,12 +62,12 @@ async def update_maa(maa_path: Path):
     if not maa_update_package or not (maa_path / maa_update_package).exists():
         return
 
-    if not await System.kill_process(maa_path / "MAA.exe"):
+    if not await process.kill_process(maa_path / "MAA.exe"):
         raise MaaUpdaterRunningError(
             "无法关闭 MAA 窗口，暂不安装更新；请退出 MAA 后重试"
         )
 
-    maa_new_set = read_file(maa_path / "config/gui.new.json")
+    maa_new_set = _utils_io.read_file(maa_path / "config/gui.new.json")
     active_scheme = maa_scheme_name(maa_new_set)
     original_default = None
     if active_scheme != "Default":
@@ -103,7 +104,9 @@ async def update_maa(maa_path: Path):
     # 更新配置
     update_set = maa_new_set.setdefault("Update", {})
     update_set["UpdatePackage"] = maa_update_package
+    update_set["CheckOnStartup"] = False
     update_set["CheckOnSchedule"] = False
+    update_set["UpdateSource"] = "GitHub"
     update_set["AutoDownloadUpdatePackage"] = False
     update_set["AutoInstallUpdatePackage"] = True
 
@@ -122,7 +125,10 @@ async def update_maa(maa_path: Path):
             configurations["Default"] = original_default
         maa_new_set["Current"] = active_scheme
 
-    write_file(maa_path / "config/gui.new.json", maa_new_set)
+    root_gui.update(MAA_GUIDE_SKIP_VALUES)
+    write_maa_update_config(
+        maa_path, maa_new_set, snapshot_path=snapshot_path, script_id=script_id
+    )
 
     try:
         await ProcessRunner.run_process(maa_path / "MAA.exe", timeout=60)
@@ -138,18 +144,34 @@ async def update_maa(maa_path: Path):
             await _wait_for_cleanup(cleanup)
             cleanup.result()
             raise
+        finally:
+            if (
+                cleanup.done()
+                and not cleanup.cancelled()
+                and cleanup.exception() is None
+            ):
+                restore_maa_update_config(
+                    maa_path, snapshot_path=snapshot_path, script_id=script_id
+                )
 
 
 async def _wait_for_updater(maa_path: Path) -> None:
     try:
         async with asyncio.timeout(_UPDATER_TIMEOUT):
-            while await System.is_process_running(maa_path / "MAA.Updater.exe"):
+            while await process.is_process_running(maa_path / "MAA.Updater.exe"):
                 await asyncio.sleep(0.2)
+        if not await process.kill_process(maa_path / "MAA.exe"):
+            raise MaaUpdaterRunningError(
+                "无法关闭更新后的 MAA 窗口，请退出 MAA 后从原生配置备份恢复"
+            )
     except TimeoutError as error:
         raise MaaUpdaterRunningError(
             "MAA 官方更新器等待超时，请等待更新结束并退出 MAA 后，从原生配置备份恢复"
         ) from error
-    if not await System.kill_process(maa_path / "MAA.exe"):
+    except MaaUpdaterRunningError:
+        raise
+    except Exception as error:
+        # 进程状态无法确认也不能恢复配置，留待下轮确认退出后再恢复。
         raise MaaUpdaterRunningError(
-            "无法关闭更新后的 MAA 窗口，请退出 MAA 后从原生配置备份恢复"
-        )
+            "无法确认 MAA 更新相关进程已退出，请稍后重试"
+        ) from error

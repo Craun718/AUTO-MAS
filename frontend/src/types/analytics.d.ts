@@ -11,6 +11,7 @@ export type AnalyticsPlanType =
   | 'MaaEndPlanConfig'
   | 'BAAHPlanConfig'
   | 'MSSPlanConfig'
+  | 'UniversalPlanConfig'
   | 'multi'
   | 'unknown'
 
@@ -65,7 +66,13 @@ export type AnalyticsNotificationChannel =
   | 'cmcc'
   | 'koishi'
   | 'openclaw_qq'
-export type AnalyticsTaskMode = 'AutoProxy' | 'ScriptConfig' | 'Update' | 'CycleRun' | 'unknown'
+export type AnalyticsTaskMode =
+  | 'AutoProxy'
+  | 'ScriptConfig'
+  | 'ScriptView'
+  | 'Update'
+  | 'CycleRun'
+  | 'unknown'
 export type AnalyticsTaskSource =
   | 'home'
   | 'scheduler'
@@ -75,6 +82,7 @@ export type AnalyticsTaskSource =
   | 'script_update'
   | 'unknown'
 export type AnalyticsScreen =
+  | 'tools'
   | 'initialization'
   | 'home'
   | 'scripts'
@@ -95,7 +103,7 @@ export type AnalyticsScreen =
   | 'taskboard'
 export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
   app_started: {
-    launch_kind: 'manual' | 'auto_start' | 'unknown'
+    launch_kind: 'manual' | 'auto_start' | 'scheduled_wakeup' | 'unknown'
     runtime_mode: AnalyticsRuntimeMode
     release_channel: 'stable' | 'beta' | 'unknown'
   }
@@ -110,10 +118,10 @@ export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
     runtime_mode: AnalyticsRuntimeMode
     duration_bucket: AnalyticsDurationBucket
   }
-  initialization_stage_finished: {
+  initialization_stage_finished_v2: {
     stage: AnalyticsInitializationStage
     runtime_mode: AnalyticsRuntimeMode
-    outcome: 'success' | 'failure'
+    outcome: 'success' | 'failure' | 'cancelled'
     known_code: AnalyticsInitializationCode
     failed_stage: AnalyticsInitializationStage | 'none'
     duration_bucket: AnalyticsDurationBucket
@@ -140,9 +148,10 @@ export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
   }
   notification_binding_finished: {
     channel_kind: 'openclaw_qq'
-    action: 'bind' | 'rebind' | 'unbind'
+    action: 'bind' | 'rebind' | 'unbind' | 'manual_bind'
     outcome:
       | 'connected'
+      | 'saved'
       | 'unbound'
       | 'failure'
       | 'expired'
@@ -156,12 +165,13 @@ export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
     outcome: 'success' | 'failure' | 'unknown'
     duration_bucket: AnalyticsDurationBucket
   }
-  initialization_finished: {
-    outcome: 'success' | 'failure' | 'skipped' | 'unconfirmed'
+  initialization_finished_v2: {
+    outcome: 'success' | 'failure' | 'cancelled' | 'skipped' | 'unconfirmed'
     flow_kind: 'first-run' | 'update' | 'startup' | 'skip'
     runtime_mode: AnalyticsRuntimeMode
     failed_stage:
       | 'none'
+      | 'runtime_binary'
       | 'python'
       | 'pip'
       | 'git'
@@ -236,7 +246,16 @@ export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
   }
   queue_schedule_changed: {
     schedule_kind: 'fixed_time' | 'interval' | 'queue_time' | 'cycle' | 'startup' | 'unknown'
-    action: 'enable' | 'disable' | 'mode' | 'interval' | 'time' | 'days' | 'run_once' | 'configure'
+    action:
+      | 'enable'
+      | 'disable'
+      | 'mode'
+      | 'interval'
+      | 'time'
+      | 'days'
+      | 'run_once'
+      | 'reset'
+      | 'configure'
     outcome: 'success' | 'failure'
     duration_bucket: AnalyticsDurationBucket
   }
@@ -255,6 +274,7 @@ export interface AnalyticsEventProps extends FeatureAnalyticsEventProps {
     mode: 'AutoProxy' | 'CycleRun'
     script_type: AnalyticsScriptType
     outcome: 'success' | 'failed' | 'skipped' | 'no_user' | 'incomplete' | 'error' | 'cancelled'
+    partial_failure: 'yes' | 'no' | 'unknown'
     duration_bucket: AnalyticsDurationBucket
   }
   native_config_action_finished: {
@@ -329,7 +349,7 @@ export type RendererAnalyticsEventName = Exclude<
   AnalyticsEventName,
   | 'app_started'
   | 'backend_start_finished'
-  | 'initialization_stage_finished'
+  | 'initialization_stage_finished_v2'
   | (typeof mainOnlyFeatureEvents)[number]
 >
 export type AnalyticsEvent = {

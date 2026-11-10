@@ -2,11 +2,12 @@
   <div class="detail-panel">
     <!-- 未选择用户时的空状态 -->
     <div v-if="!hasUserSelected" class="empty-state">
-      <div class="empty-content">
-        <UserSwitchOutlined class="empty-icon" />
-        <span class="empty-title">{{ t('history.selectUser') }}</span>
-        <span class="empty-desc">{{ t('history.selectUserDesc') }}</span>
-      </div>
+      <NoData :image-style="{ height: '56px' }">
+        <template #description>
+          <div>{{ t('core.history.selectUser') }}</div>
+          <div>{{ t('core.history.selectUserDesc') }}</div>
+        </template>
+      </NoData>
     </div>
 
     <!-- 已选择用户时显示详情 -->
@@ -16,7 +17,7 @@
         type="warning"
         show-icon
         class="aggregate-warning"
-        :message="t('history.aggregateWarning')"
+        :message="t('core.history.aggregateWarning')"
         :description="aggregateErrors.map(error => `${error.key}: ${error.message}`).join('; ')"
       />
       <!-- 统计信息卡片 -->
@@ -39,7 +40,6 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { UserSwitchOutlined } from '@ant-design/icons-vue'
 import HistoryRecordList from './HistoryRecordList.vue'
 import UserStatisticsCard from './UserStatisticsCard.vue'
 import type { PullCountStatistics } from '@/types/history'
@@ -89,29 +89,6 @@ defineEmits<{
   border: 1px solid var(--ant-color-border-secondary);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
   min-height: 300px;
-}
-
-.empty-content {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  text-align: center;
-}
-
-.empty-icon {
-  font-size: 56px;
-}
-
-.empty-title {
-  font-size: 18px;
-  font-weight: 500;
-  color: var(--ant-color-text-secondary);
-}
-
-.empty-desc {
-  font-size: 14px;
-  max-width: 280px;
 }
 
 .detail-content {

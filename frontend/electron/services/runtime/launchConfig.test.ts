@@ -11,6 +11,7 @@ import {
   resolveDevelopmentRuntimeRoot,
   resolveRuntimeExecutable,
   resolveRuntimeLaunchConfig,
+  resolveRuntimeLaunchModeDetail,
 } from './launchConfig'
 
 const warn = vi.fn()
@@ -56,12 +57,6 @@ afterEach(() => {
 })
 
 describe('resolveRuntimeExecutable', () => {
-  it('环境变量指向的文件存在时直接使用', () => {
-    process.env[RUNTIME_EXE_ENV] = EXISTING_EXE
-
-    expect(resolveRuntimeExecutable()).toBe(EXISTING_EXE)
-  })
-
   describe('捆绑位置', () => {
     /** 非 Electron 环境没有 resourcesPath，用例自己指一个临时目录。 */
     let resourcesPath: string | undefined
@@ -122,5 +117,39 @@ describe('resolveRuntimeLaunchConfig', () => {
       repo: undefined,
       dataRoot: appRoot,
     })
+  })
+})
+
+describe('启动模式默认值与存量配置', () => {
+  it('源码与安装版分别默认使用 development 和 managed', () => {
+    expect(resolveRuntimeLaunchModeDetail()).toEqual({
+      mode: 'development',
+      source: 'default',
+    })
+    setPackaged(true)
+    expect(resolveRuntimeLaunchModeDetail()).toEqual({ mode: 'managed', source: 'default' })
+  })
+
+  it.each(['off', 'managed', 'development'])('存量 %s 设置不再覆盖构建默认值', savedMode => {
+    fs.mkdirSync(path.join(appRoot, 'config'))
+    fs.writeFileSync(
+      path.join(appRoot, 'config', 'frontend_config.json'),
+      JSON.stringify({ Runtime: { LaunchMode: savedMode } })
+    )
+    expect(resolveRuntimeLaunchConfig(appRoot).mode).toBe('development')
+    setPackaged(true)
+    expect(resolveRuntimeLaunchConfig(appRoot).mode).toBe('managed')
+  })
+
+  it('非法环境变量使用构建默认值，合法环境变量仍可覆盖', () => {
+    fs.mkdirSync(path.join(appRoot, 'config'))
+    fs.writeFileSync(
+      path.join(appRoot, 'config', 'frontend_config.json'),
+      JSON.stringify({ Runtime: { LaunchMode: 'managed' } })
+    )
+    process.env[RUNTIME_MODE_ENV] = 'off'
+    expect(resolveRuntimeLaunchModeDetail()).toEqual({ mode: 'development', source: 'default' })
+    process.env[RUNTIME_MODE_ENV] = 'development'
+    expect(resolveRuntimeLaunchModeDetail()).toEqual({ mode: 'development', source: 'env' })
   })
 })

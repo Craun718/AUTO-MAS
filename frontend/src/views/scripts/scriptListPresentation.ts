@@ -1,20 +1,28 @@
 import { translate as t } from '@/i18n'
 import { SCRIPT_LOGOS, SCRIPT_LABELS } from '@/utils/scriptLogos'
+import { SCRIPT_METADATA } from '@/utils/scriptMetadata'
 import type { ScriptListItem, ScriptListUser } from './scriptListModel'
 import {
   isMaaFWFamily,
   resolveMaaFWFlavor,
-  type MaaFWFlavorType,
+  usesMaaFWProjectIcon,
 } from '@/composables/useMaaFWFlavor'
+import { buildMaaFWScriptIconUrl } from '@/utils/maafwProjectIcon'
 export const getScriptLogo = (type: ScriptListItem['type']) => SCRIPT_LOGOS[type]
+
+/** MaaFW 家族的头像：特调用注册表里声明的图标；通用 MaaFW 用项目自己的图标，取不到由调用方回退 */
+export const getMaaFWScriptLogo = (script: Pick<ScriptListItem, 'id' | 'type'>) => {
+  const flavor = resolveMaaFWFlavor(script.type)
+  return usesMaaFWProjectIcon(flavor) ? buildMaaFWScriptIconUrl(script.id) : flavor.logo
+}
 
 export const getScriptLogoAlt = (type: ScriptListItem['type']) =>
   type === 'OkNte' ? 'ok-nte' : SCRIPT_LABELS[type]
 
 const CONFIG_SOURCE_KEYS: Record<string, string> = {
-  shared: 'comp.configSourceShared',
-  independent: 'comp.configSourceIndependent',
-  native: 'comp.configSourceNative',
+  shared: 'core.comp.configSourceShared',
+  independent: 'core.comp.configSourceIndependent',
+  native: 'core.comp.configSourceNative',
 }
 
 const OVERLAY_SCRIPT_TYPES = new Set([
@@ -62,25 +70,8 @@ export const getScriptTypeLabel = (script: ScriptListItem) => {
   return type
 }
 
-// MaaFW 与各特调的标签颜色取自特调注册表
-const SCRIPT_TYPE_TAG_COLORS: Record<Exclude<ScriptListItem['type'], MaaFWFlavorType>, string> = {
-  MAA: 'blue',
-  SRC: 'purple',
-  MaaEnd: 'blue',
-  Okww: 'blue',
-  OkNte: 'blue',
-  HSR: 'purple',
-  BetterGI: 'gold',
-  ZzzOd: 'volcano',
-  BAAH: 'magenta',
-  Whimbox: 'pink',
-  General: 'green',
-}
-
 export const getScriptTypeTagColor = (type: ScriptListItem['type']) =>
-  isMaaFWFamily(type)
-    ? resolveMaaFWFlavor(type).typeTagColor
-    : (SCRIPT_TYPE_TAG_COLORS[type] ?? 'green')
+  SCRIPT_METADATA[type]?.typeTagColor ?? 'green'
 
 export const getMaaEndResourceLabel = (user: ScriptListUser): string => {
   return user.Info?.Resource || '官服'
@@ -181,12 +172,12 @@ const getZzzOdRegion = (user: ScriptListUser): string => user.Game?.GameRegion |
 export const getZzzOdRegionLabel = (user: ScriptListUser): string => {
   // 区服文案复用编辑页的 i18n 键，避免英文界面下标签显示中文
   const labels: Record<string, string> = {
-    cn: t('edit.zzzodRegionCn'),
-    cn_b: t('edit.zzzodRegionCnB'),
-    us: t('edit.zzzodRegionUs'),
-    eu: t('edit.zzzodRegionEu'),
-    asia: t('edit.zzzodRegionAsia'),
-    twhkmo: t('edit.zzzodRegionTwHkMo'),
+    cn: t('core.edit.zzzodRegionCn'),
+    cn_b: t('core.edit.zzzodRegionCnB'),
+    us: t('core.edit.zzzodRegionUs'),
+    eu: t('core.edit.zzzodRegionEu'),
+    asia: t('core.edit.zzzodRegionAsia'),
+    twhkmo: t('core.edit.zzzodRegionTwHkMo'),
   }
   return labels[getZzzOdRegion(user)] ?? labels.cn
 }

@@ -42,7 +42,7 @@ from typing import Awaitable, Callable, Collection, Mapping, Sequence
 
 import httpx
 
-from app.utils.constants import UTC4
+from app.utils import UTC4
 
 from .engine import (
     apply_achievements,
@@ -196,7 +196,7 @@ def parse_cultivate_targets(payload: object) -> tuple[OperatorTarget, ...]:
             continue
         raw_goals = entry.get("goals")
         # 同一 (kind, target_id) 只保留首条：手改配置可能造出重复 goal，
-        # 重复条目在编辑器里不可见却会重复计缺口（keep-first，不重排用户配置）
+        # 重复条目在编辑器里不可见却会重复计缺口（keep-first，不重排账号配置）
         goals_by_key: dict[tuple[GoalKind, str], Goal] = {}
         for item in raw_goals if isinstance(raw_goals, list) else []:
             if (goal := _parse_goal(item)) is not None:
@@ -205,6 +205,44 @@ def parse_cultivate_targets(payload: object) -> tuple[OperatorTarget, ...]:
         if goals:
             targets.append(OperatorTarget(operator_id, tuple(goals)))
     return tuple(targets)
+
+
+def append_owned_cultivate_targets(
+    raw_targets: list,
+    *,
+    catalog: list[dict],
+    progressions: Mapping[str, Progression],
+) -> list:
+    """为已有干员补充未达成的默认目标，整条保留已配置干员及未知字段。"""
+
+    targets = list(raw_targets)
+    configured = {
+        entry["operator_id"]
+        for entry in targets
+        if isinstance(entry, dict) and isinstance(entry.get("operator_id"), str)
+    }
+    for operator in catalog:
+        operator_id = operator["value"]
+        progression = progressions.get(operator_id)
+        if operator_id in configured or progression is None:
+            continue
+        goals: list[Goal] = []
+        elite = min(2, operator.get("maxElite", 0))
+        skill = min(7, operator.get("maxSkillLevel", 0))
+        if elite > progression.elite:
+            goals.append(Goal("elite", "", elite))
+        if (
+            skill > 1
+            and progression.skill_level is not None
+            and skill > progression.skill_level
+        ):
+            goals.append(Goal("skill", "", skill))
+        if goals:
+            targets.extend(
+                dump_cultivate_targets([OperatorTarget(operator_id, tuple(goals))])
+            )
+            configured.add(operator_id)
+    return targets
 
 
 def takeover_notice_patch_value(
@@ -295,7 +333,7 @@ def filter_catalog_by_goals(
 def dump_cultivate_targets(
     targets: tuple[OperatorTarget, ...] | list[OperatorTarget],
 ) -> list[dict]:
-    """把契约目标序列化回用户配置 JSON（与 parse_cultivate_targets 对称）。"""
+    """把契约目标序列化回账号配置 JSON（与 parse_cultivate_targets 对称）。"""
 
     return [
         {
@@ -318,7 +356,7 @@ class DepotCultivateService:
     """MAA 库存保持编辑器的数据编排服务（组合根 + 用例）。
 
     依赖以端口形式注入，默认实现为生产装配：
-    - `dataset_loader`：取养成数据集（默认一图流缓存加载，带磁盘/进程缓存）；
+    - `dataset_loader`：取养成数据集（默认下载站快照，回退一图流，带磁盘/进程缓存）；
     - `progressions` / `inventory_chain`：练度与库存来源链。
 
     测试或未来接入第二个数据源时替换构造参数即可，本类之外零改动。
@@ -420,7 +458,7 @@ class DepotCultivateService:
             ``[{value: char_id, label: 名称, rarity, profession, maxElite,
             dataMissing, skills, modules}]``（skills/modules 为目标编辑行展示
             用名称目录，各自带可达档位上限 maxLevel，决策 40），稀有度降序、
-            名称升序；一图流不可用且无缓存时抛 YituliuDataError。
+            名称升序；远端均不可用且无缓存时抛 YituliuDataError。
         """
 
         catalog = await load_operator_catalog(config_path, proxy)
@@ -628,6 +666,7 @@ depot_cultivate_service = DepotCultivateService()
 
 __all__ = [
     "DepotCultivateService",
+    "append_owned_cultivate_targets",
     "depot_cultivate_service",
     "get_certifying_chain",
     "get_inventory_chain",

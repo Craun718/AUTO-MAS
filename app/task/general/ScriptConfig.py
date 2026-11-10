@@ -20,19 +20,19 @@ import uuid
 from pathlib import Path
 
 from app.config import ConfigCollection
-from app.core.ws import Publisher, protocol
+from app.core import Publisher
+from app.core.ws import protocol
 from app.models.config import GeneralConfig, GeneralUserConfig
 from app.models.emulator import DeviceBase
 from app.models.schema import WSTaskNoticeData
 from app.models.task import ScriptItem, TaskExecuteBase
-from app.services import System
 from app.task.proxy_helpers import (
     CONFIG_BASE_NATIVE,
     CONFIG_BASE_SHARED,
     read_config_base,
 )
-from app.utils import ProcessManager, get_logger
-from app.utils.io import mark_native_config_injected, swap_in_dir
+from app.utils import ProcessManager, get_logger, process
+from app.utils import io as _utils_io
 
 logger = get_logger("通用脚本设置")
 
@@ -129,9 +129,9 @@ class ScriptConfigTask(TaskExecuteBase):
 
         logger.info(f"开始配置脚本运行参数: 脚本设置 {self.cur_user_item.user_id}")
 
-        await System.kill_process(self.script_set_exe_path)
+        await process.kill_process(self.script_set_exe_path)
 
-        # 查看会话的脚本级入口：原生配置即所选备份，跳过下发（用户级为目录
+        # 查看会话的托管级入口：原生配置即所选备份，跳过下发（账号级为目录
         # 副本型，强制照常下发——GUI 所见即备份，不受原生来源门控影响）
         if self.task_info.view_only and self.cur_user_item.user_id == "Default":
             logger.info("通用脚本查看会话跳过配置下发: 原生配置即所选备份")
@@ -141,8 +141,8 @@ class ScriptConfigTask(TaskExecuteBase):
             logger.info("脚本原生配置：跳过写入脚本配置")
             return
 
-        # 下发前归档 MAS 配置到用户池（下发源，会话保存会覆盖它；指纹去重，
-        # 失败不阻断会话）。General 的 ConfigFile 恒按用户，无 owner 解耦；
+        # 下发前归档 MAS 配置到账号池（下发源，会话保存会覆盖它；指纹去重，
+        # 失败不阻断会话）。General 的 ConfigFile 恒按账号，无 owner 解耦；
         # 查看会话的 ConfigFile 即刚恢复的备份，无需再归档
         if not self.task_info.view_only:
             from .tools.backup_archive import archive_mas_runtime_backup
@@ -161,12 +161,12 @@ class ScriptConfigTask(TaskExecuteBase):
                 / f"data/{self.script_info.script_id}/{self.cur_user_item.user_id}/ConfigFile"
             ).exists()
         ):
-            swap_in_dir(
+            _utils_io.swap_in_dir(
                 Path.cwd()
                 / f"data/{self.script_info.script_id}/{self.cur_user_item.user_id}/ConfigFile",
                 self.script_config_path,
             )
-            mark_native_config_injected(
+            _utils_io.mark_native_config_injected(
                 Path.cwd() / f"data/{self.script_info.script_id}/Temp",
                 self.script_config_path,
                 script_id=self.script_info.script_id,
@@ -186,23 +186,23 @@ class ScriptConfigTask(TaskExecuteBase):
                 self.script_config_path,
             )
 
-        logger.success(f"MAA运行参数配置完成: 设置脚本 {self.cur_user_item.user_id}")
+        logger.success(f"MAA运行参数配置完成: 设置账号 {self.cur_user_item.user_id}")
 
     async def final_task(self):
 
         await self.general_process_manager.kill()
-        await System.kill_process(self.script_set_exe_path)
+        await process.kill_process(self.script_set_exe_path)
         del self.general_process_manager
 
         # 查看会话：只读预览，不把 GUI 内的改动回写 MAS 配置副本（原生配置
         # 现场由 manager 的任务前快照还原）
         if self.task_info.view_only:
             logger.success("通用脚本查看结束（只读，不回写配置）")
-            self.cur_user_item.status = "完成"
+            await self.cur_user_item.set_state(status="完成")
             return
 
         if not self.use_mas_config:
-            logger.info("脚本原生来源配置：跳过回写用户独立配置")
+            logger.info("脚本原生来源配置：跳过回写独立配置")
             return
 
         # 源是用户自己填的脚本配置位置，可能压根不存在（路径填错、脚本还没生成过
@@ -245,7 +245,7 @@ class ScriptConfigTask(TaskExecuteBase):
             )
 
     async def on_crash(self, e: Exception):
-        self.cur_user_item.status = "异常"
+        await self.cur_user_item.set_state(status="异常")
         logger.opt(exception=True).warning(f"脚本设置任务出现异常: {e}")
         await Publisher.send(
             id=self.task_info.task_id,

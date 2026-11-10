@@ -1,6 +1,6 @@
 ---
 name: mas-skills
-description: Use when a task needs AUTO-MAS engineering conventions across frontend, UI, code style, schema naming, module boundaries, function design, API contracts, data modeling, script adapters (MAA, SRC, MaaEnd, General, ok-script family such as Okww and OkNte, multi-engine HSR), anonymous telemetry, E2E flows, plan schedules, or game community sign-in.
+description: Use when a task needs AUTO-MAS engineering conventions across frontend, UI, code style, validation and failure handling, test design, schema naming, module boundaries, function design, API contracts, data modeling, task scheduling, script adapters (MAA, SRC, MaaEnd, General, ok-script family such as Okww and OkNte, multi-engine HSR), anonymous telemetry, E2E flows, plan schedules, or game community sign-in.
 ---
 
 # MAS Skills
@@ -50,9 +50,13 @@ Use these skills as needed:
 9. `mas-script-specialized-adapter`: specialized script integration by script frontend architecture line; requires intake before implementation.
 10. `mas-plan-schedule`: plan schedule type registration, backend/frontend plan dispatch, plan combobox consumers, and per-type table integration.
 11. `mas-e2e`: author-local real script/game/account runs, isolated browser flows, PR-specific selection, sanitized evidence, the command matrix, and the post-PR hand-off that offers those commands to the developer.
-12. `mas-game-sign`: game community sign-in providers, credential encryption and login routes, sign-in locks and trigger paths, and result/notification contracts.
-13. `mas-ci-checks`: every gate that runs on a PR to `dev` (format, lint, typecheck, changelog fragment, `uv.lock`, revert hints, CNB mirror, unsigned Windows build) and the exact local command for each.
+12. `mas-game-community`: game community sign-in providers, credential encryption and login routes, sign-in locks and trigger paths, and result/notification contracts.
+13. `mas-ci-checks`: every gate that runs on a PR to `dev` (format, lint, typecheck, full pytest suite, changelog fragment, `uv.lock`, revert hints, CNB mirror, unsigned Windows build) and the exact local command for each.
 14. `mas-telemetry`: proactive anonymous telemetry for new or changed business workflows, safe field contracts, result ownership, operation deduplication and isolated validation.
+15. `mas-task-scheduler`: task requirements and runtime identities, L1-L4 dispatch, parent-owned locks, cancellation and finalization, task updates, queue triggers and legacy-manager boundaries; use its confirmed target design rather than treating migration code as the specification.
+16. `mas-testing`: required before choosing verification or designing, adding, changing or reviewing tests; selects checks by reachable behavior and total cost, reuses automation and requires execution evidence.
+17. `mas-doc-tutorial`: documentation tutorials produced or refreshed from verified UI flows, versioned screenshots, and per-topic preview evidence.
+18. `mas-defensive-programming`: validation, guards, exception handling, fallbacks, retries and compatibility paths based on reachable inputs and existing guarantees.
 
 ## Global Constraints
 
@@ -60,7 +64,7 @@ Apply these constraints before selecting or combining sub-skills.
 
 1. Make minimal necessary changes first; avoid broad refactors unless explicitly requested. Required extraction under the frontend [Component Size Policy](../mas-frontend-standards/SKILL.md#component-size-policy) is part of the affected task, not unrelated cleanup.
 2. Align with current code style and existing project conventions in the touched module.
-3. Avoid over-engineering, over-abstraction, and defensive programming that does not match existing code patterns.
+3. Avoid over-engineering and over-abstraction; validation and failure-handling decisions follow [mas-defensive-programming](../mas-defensive-programming/SKILL.md).
 4. Study similar existing implementations deeply before coding and follow established local patterns.
 5. Generated OpenAPI files are updated only through the project generator. Run regeneration within the authorized task; report a concrete blocker if the required backend or toolchain is unavailable. Do not hand-edit generated code or stop at a regeneration reminder when the generation step is executable.
 6. For frontend work, load `mas-frontend-standards`; for UI or user-facing component behavior, also load `mas-frontend-ui`.
@@ -74,6 +78,10 @@ Apply these constraints before selecting or combining sub-skills.
 For every new or changed user-visible operation, page, lifecycle path or script-adapter flow, load `mas-telemetry` in addition to the domain skills below. Do not wait for an explicit telemetry request. Pure prose/style/generated-only edits and read-only tasks do not authorize new collection or implementation.
 Choose sub-skills by task intent.
 
+Before choosing verification or designing, adding, changing or reviewing any test, load [mas-testing](../mas-testing/SKILL.md), including verification planned during feature or bug-fix work and tests outside `tests/`. Apply it before deciding to add tests; running existing tests alone does not trigger it.
+
+Before designing, changing or reviewing production validation, guards, exception handling, fallbacks, retries or compatibility paths, load [mas-defensive-programming](../mas-defensive-programming/SKILL.md). It applies independently of test work.
+
 1. Task mentions field names, shared terms, schema key consistency:
 Use `mas-schema-naming`.
 2. Task touches `frontend`, `src/views`, `src/components`, `src/composables`, `src/router`, `src/types`, `src/utils`, Vue, TypeScript, Vite, Electron renderer, API composables, forms, validation, or frontend verification:
@@ -83,7 +91,7 @@ Use `mas-frontend-ui` with `mas-frontend-standards`.
 4. Task implements, fixes, refactors, or reviews repository code:
 Use `mas-code-standards` as the baseline, then add the minimum domain-specific `mas-*` skills. Skip it for read-only work unless code conventions or commit wording are requested.
 5. Task mentions layer ownership, imports, coupling, or where code should live:
-Use `mas-module-boundary`.
+Use `mas-module-boundary` and its **后端源码组织规范**.
 6. Task mentions function splitting, signature quality, return/error behavior:
 Use `mas-function-design`.
 7. Task mentions endpoint payloads, response model, error contract, websocket payloads:
@@ -99,11 +107,15 @@ Use `mas-code-standards` for code-style decisions; use the docs site for contrib
 12. Task mentions plan schedules, schedule types, `PlanConfig`, `PLAN_BOOK`, plan comboboxes, or adding a new plan table:
 Use `mas-plan-schedule`.
 13. Task mentions game community sign-in, `app/tools/game_sign*`, a sign-in platform such as Skland/Miyoushe/Kuro/Taygedo, sign-in credentials or QR login, or sign-in result and notification behavior:
-Use `mas-game-sign`.
+Use `mas-game-community`.
 14. Task mentions cherry-picking a fix to a `release/{version}` branch, backporting to a released version, or hot-updating released backend code:
 Apply the cherry-pick rule in **Project Rule Areas** before touching git; confirm the commit is small and pure backend by inspecting the files it actually touches.
 15. Task mentions a red PR, a CI failure, GitHub Actions, format / lint / typecheck gates, the `skip-changelog` or `changelog-maintenance` labels, or editing `.github/workflows`, `.github/actions`, `scripts/changelog.py`, `scripts/check_reverts.py`:
 Use `mas-ci-checks`.
+16. Task mentions task creation or requirement trees, runtime task nodes, L1-L4 execution, TaskBase, scheduler locks or cancellation, task snapshots/WS updates, queue startup/timed/cycle triggers, or legacy-manager migration:
+Use [mas-task-scheduler](../mas-task-scheduler/SKILL.md). Combine data-model and API skills for model/contract changes; script-owned capabilities still follow the specialized-adapter boundary. Plan-type registration alone stays with `mas-plan-schedule`.
+17. Task creates or refreshes user tutorials, batches documentation screenshots, or corrects drift between article instructions and the application UI:
+Use `mas-doc-tutorial`; combine `mas-e2e` when defining or running its capture flows.
 
 ## Combined Execution Order
 
@@ -112,19 +124,21 @@ When multiple concerns appear, apply this order:
 1. `mas-frontend-standards`, when the task touches frontend code or docs.
 2. `mas-frontend-ui`, when the task touches UI or user-facing component behavior.
 3. `mas-code-standards`
+   Load `mas-defensive-programming` here when the task involves validation or failure handling.
 4. `mas-module-boundary`
 5. `mas-data-model`
 6. `mas-schema-naming`
 7. `mas-function-design`
 8. `mas-api-contract`
-9. `mas-script-specialized-adapter` after architecture intake, when the task is a specialized adapter.
-10. `mas-plan-schedule`
-11. `mas-game-sign`
-12. `mas-telemetry`, for new or changed observable workflows; establish the real result owner before observing it.
-13. `mas-e2e`, when the task requires an E2E flow or evidence.
-14. `mas-ci-checks`, when the work ends by making a PR pass CI.
+9. `mas-task-scheduler`, for execution-tree, lifecycle, dispatch or queue-trigger changes.
+10. `mas-script-specialized-adapter` after architecture intake, when the task is a specialized adapter.
+11. `mas-plan-schedule`
+12. `mas-game-community`
+13. `mas-telemetry`, for new or changed observable workflows; establish the real result owner before observing it.
+14. `mas-e2e`, when the task requires an E2E flow or evidence.
+15. `mas-ci-checks`, when the work ends by making a PR pass CI.
 
-Reason: frontend tasks need their engineering and UI constraints loaded before implementation decisions; then establish local conventions, place code correctly, stabilize model structure, then naming, function behavior, and transport contract. Specialized adapters add a mandatory architecture-intake step, plan schedule rules apply when the task touches scheduler registration, and game sign rules apply last among the implementation skills because they constrain credential handling and external request behavior inside an already-placed module. CI checks come after everything else because they only push finished work through the PR gates.
+Reason: frontend tasks need their engineering and UI constraints loaded before implementation decisions; then establish local conventions, place code correctly, stabilize model structure, then naming, function behavior, and transport contract. Runtime scheduler rules assign creation, locks, execution and finalization to their owning layers; specialized adapters add a mandatory architecture-intake step. Plan schedule rules cover plan-type registration, and game sign rules constrain credential handling and external request behavior inside an already-placed module. CI checks come after everything else because they only push finished work through the PR gates.
 
 ## Output Requirements
 

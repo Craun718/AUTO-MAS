@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 from typing import (
@@ -29,9 +30,64 @@ from pydantic import (
     field_validator,
 )
 
-from app.utils.constants import MSS_DEFAULT_TRIBULATION_STAGE, MSS_TRIBULATION_STAGES
+from app.config.wire import config_contract
+from app.models.task import TaskItem, TaskMode, TaskParams, TaskTriggerReason
+from app.utils import MSS_DEFAULT_TRIBULATION_STAGE, MSS_TRIBULATION_STAGES
+from app.utils.contracts.power import PowerSignal
+
+
+class TaskSelectionNode(BaseModel):
+    """有序要求节点；队列下 uid 指队列项，直接运行时指托管。"""
+
+    model_config = ConfigDict(extra="forbid")
+    uid: str
+    params: TaskParams = Field(default_factory=dict)
+    children: dict[int, "TaskSelectionNode"] = Field(default_factory=dict)
+
+    @field_validator("children", mode="before")
+    @classmethod
+    def validate_indices(cls, value):
+        if not isinstance(value, dict) or [str(k) for k in value] != [
+            str(i) for i in range(len(value))
+        ]:
+            raise ValueError("任务索引必须从 0 开始连续递增")
+        return value
+
+
+type TaskRequirements = (
+    Mapping[int, TaskSelectionNode | Mapping[str, object]]
+    | Mapping[str, TaskSelectionNode | Mapping[str, object]]
+)
+
+TaskTreeData = config_contract(TaskItem, include_collections=True)
+
 
 type HistoryCounterValue = int | float | dict[str, HistoryCounterValue]
+
+
+class McpStatusData(BaseModel):
+    """MCP 的 HTTP 快照与 WS 进度共用契约；revision 在同一进程内单调递增。"""
+
+    enabled: bool
+    state: Literal["skipped", "pending", "running", "ready", "failed", "cancelled"]
+    stage: Literal["importing", "building", "validating", "mounting"] | None
+    startedAt: AwareDatetime | None
+    finishedAt: AwareDatetime | None
+    elapsedMs: int = Field(ge=0)
+    toolCount: int = Field(ge=0)
+    error: (
+        Literal[
+            "import_failed",
+            "build_failed",
+            "validation_failed",
+            "mount_failed",
+            "cleanup_failed",
+        ]
+        | None
+    )
+    instanceId: str = Field(description="后端进程标识；重启后 revision 重新开始")
+    runId: str = Field(description="加载尝试标识，显式重试时更换")
+    revision: int = Field(ge=0)
 
 
 class HistoryCounterStatistic(BaseModel):
@@ -107,10 +163,13 @@ HistoryAttachmentKind = Literal["log", "image", "video", "diagnostic"]
 
 
 class HistoryAttachmentInput(BaseModel):
+    """附件归档输入；copy 保留原件，move 接管可释放的文件。"""
+
     path: Path
     kind: HistoryAttachmentKind
     role: str
     display_name: str
+    archive_mode: Literal["move", "copy"] = "move"
 
 
 class HistoryWrite(BaseModel):
@@ -311,7 +370,7 @@ class EmulatorDeleteIn(BaseModel):
     emulatorId: str = Field(..., description="模拟器 ID")
 
 
-PlanComboxConsumer = Literal["maa", "maaend", "baah", "mss"]
+PlanComboxConsumer = Literal["maa", "maaend", "baah", "mss", "universal"]
 
 
 class MaaEndAutoEssencePlanKey(BaseModel):
@@ -343,13 +402,11 @@ class MaaEndProtocolSpacePlanKey(BaseModel):
     WeaponProgression: Literal["WeaponEXP", "WeaponTune"] = Field(
         default="WeaponEXP", description="武器养成任务"
     )
-    CrisisDrills: Literal[
-        "AdvancedProgression1",
-        "AdvancedProgression2",
-        "AdvancedProgression3",
-        "AdvancedProgression4",
-        "AdvancedProgression5",
-    ] = Field(default="AdvancedProgression1", description="危境预演任务")
+    CrisisDrills: str = Field(
+        default="AdvancedProgression1",
+        description="危境预演任务，由 MaaEnd 声明",
+        min_length=1,
+    )
     RewardsSetOption: Literal["RewardsSetA", "RewardsSetB"] = Field(
         default="RewardsSetA", description="奖励组选项"
     )
@@ -595,6 +652,8 @@ class WSSystemNoticeData(BaseModel):
     level: Literal["info", "warning", "error"] = Field(..., description="提示级别")
     title: str = Field(..., description="标题")
     lines: List[str] = Field(default_factory=list, description="正文，每项一行")
+    titleKey: Optional[str] = Field(default=None, description="可选标题词表键")
+    lineKeys: List[str] = Field(default_factory=list, description="可选正文词表键")
 
 
 class WSEmulatorOperationData(BaseModel):
@@ -613,13 +672,13 @@ class WSEmulatorOperationData(BaseModel):
 
 
 class WSAvdUpdateProgressData(BaseModel):
-    """魔改 AVD 更新进度 (type=emulator2.avd-update.progress, id=EmulatorManager)
+    """ModAVD 更新进度 (type=emulator2.avd-update.progress, id=EmulatorManager)
 
     下载、解包、核对、换上共用；``status`` 为 success / failed / idle 时这一次操作结束，
     界面据此重新取一次状态快照。
     """
 
-    root: str = Field(..., description="魔改 AVD 根目录")
+    root: str = Field(..., description="ModAVD 根目录")
     stage: str = Field(
         ...,
         description=(
@@ -639,99 +698,62 @@ class WSAvdUpdateProgressData(BaseModel):
     )
 
 
-class WSTaskUserInfoData(BaseModel):
-    """任务快照中的用户状态。"""
-
-    user_id: str = Field(..., description="用户 ID")
-    name: str = Field(..., description="用户名称")
-    status: str = Field(..., description="用户执行状态")
-
-
-class WSTaskScriptInfoData(BaseModel):
-    """任务快照中的脚本状态。"""
-
-    script_id: str = Field(..., description="脚本 ID")
-    name: str = Field(..., description="脚本名称")
-    status: str = Field(..., description="脚本执行状态")
-    userList: List[WSTaskUserInfoData] = Field(
-        default_factory=list, description="脚本下的用户状态"
-    )
-
-
-class WSTaskCyclePreviewData(BaseModel):
-    """循环运行的一个待运行条目。"""
-
-    queueItemId: str = Field(..., description="队列项 ID")
-    scriptId: str = Field(..., description="脚本 ID")
-    scriptName: str = Field(..., description="脚本名称")
-    nextRunAt: str = Field(..., description="下次运行时间, 格式为YYYY-MM-DD HH:MM:SS")
-    isDue: bool = Field(default=False, description="是否已到运行时间")
-    isRunning: bool = Field(default=False, description="是否正在运行")
-
-
-class WSTaskInfoUpdatedData(BaseModel):
-    """任务信息全量快照 (type=task.info.updated)。"""
-
-    task_info: List[WSTaskScriptInfoData] = Field(
-        default_factory=list, description="任务脚本与用户状态"
-    )
-    cycleNextList: List[WSTaskCyclePreviewData] = Field(
-        default_factory=list, description="循环运行的待运行条目, 仅循环任务非空"
-    )
+WSTaskInfoUpdatedData = TaskTreeData
 
 
 class WSTaskLogUpdatedData(BaseModel):
-    """任务日志更新 (type=task.log.updated), 按序号增量推送。"""
+    """任务日志增量；序号不连续时通过完整快照重新建立基线。"""
 
-    log: str = Field(default="", description="append 为真时是新增片段, 否则是完整日志")
-    seq: int = Field(default=0, description="推送序号, 每个任务独立, 从 1 起单调递增")
-    append: bool = Field(default=False, description="是否追加到已有日志, 否则整体替换")
-    firstLine: int = Field(
-        default=1,
-        description="log 第一行在完整日志里的行号, 供界面显示真实行号; append 时忽略",
-    )
+    log: str = Field(default="", description="追加片段或替换日志")
+    seq: int = Field(default=0, description="任务内递增的日志消息序号")
+    append: bool = Field(default=False, description="是否追加，否则整体替换")
+    firstLine: int = Field(default=1, description="替换日志的原始首行号，追加时忽略")
 
 
 class WSTaskScriptIdentityData(BaseModel):
-    """任务关联的脚本静态标识。"""
+    """任务关联的托管静态标识。"""
 
-    scriptId: str = Field(..., description="脚本 ID")
-    scriptType: str = Field(..., description="脚本类型键")
+    scriptId: str = Field(..., description="托管 ID")
+    scriptType: str = Field(..., description="托管类型键")
 
 
 class TaskRuntimeSnapshotItem(BaseModel):
     """一个运行中任务的 HTTP 初始快照。"""
 
+    task: TaskTreeData
     taskId: str = Field(..., description="任务 ID")
-    mode: Literal["AutoProxy", "ScriptConfig", "Update"] = Field(
+    mode: TaskMode = Field(
         ..., description="脚本执行模式; 循环运行的脚本同样按 AutoProxy 执行"
     )
-    isCycle: bool = Field(default=False, description="是否为循环运行任务")
-    queueId: Optional[str] = Field(default=None, description="调度队列 ID")
+    trigger: TaskTriggerReason = Field(
+        default=TaskTriggerReason.MANUAL, description="任务触发原因"
+    )
     scriptId: Optional[str] = Field(default=None, description="脚本 ID")
     userId: Optional[str] = Field(default=None, description="用户 ID")
     stopping: bool = Field(default=False, description="任务是否正在停止")
     scripts: List[WSTaskScriptIdentityData] = Field(
-        default_factory=list, description="任务关联的脚本静态标识"
+        default_factory=list, description="任务关联的托管静态标识"
     )
-    task_info: List[WSTaskScriptInfoData] = Field(
-        default_factory=list, description="任务脚本与用户状态"
-    )
-    cycleNextList: List[WSTaskCyclePreviewData] = Field(
-        default_factory=list, description="循环运行的待运行条目, 仅循环任务非空"
-    )
-    log: str = Field(default="", description="已推送的脚本日志, 与下一条增量推送衔接")
-    logSeq: int = Field(default=0, description="已推送日志对应的推送序号")
-    logFirstLine: int = Field(default=1, description="快照日志首行在完整日志里的行号")
+
+    log: str = Field(default="", description="任务当前日志")
+    logSeq: int | None = Field(default=None, description="日志基线序号，缺失时不能追加")
+    logFirstLine: int = Field(default=1, description="快照日志在来源中的起始行号")
+
+
+class ScriptStatusOverviewItem(BaseModel):
+    """托管配置与持久化历史的只读概览，不包含运行任务状态。"""
+
+    scriptId: str
+    scriptType: str
+    scheduled: bool = False
+    lastRunAt: AwareDatetime | None = None
+    lastFailed: bool = False
 
 
 class TaskRuntimeSnapshot(BaseModel):
-    """任务运行与定时队列 HTTP 初始快照。"""
+    """实际运行任务的 HTTP 初始快照。"""
 
     tasks: List[TaskRuntimeSnapshotItem] = Field(default_factory=list)
-    scheduledScripts: List[WSTaskScriptIdentityData] = Field(
-        default_factory=list, description="已启用定时队列关联的脚本静态标识"
-    )
 
 
 class TaskStatusOut(OutBase):
@@ -743,11 +765,10 @@ class TaskStatusOut(OutBase):
     )
     detail: Optional[str] = Field(default=None, description="任务结果描述")
     error: Optional[str] = Field(default=None, description="任务错误信息")
-    mode: Optional[Literal["AutoProxy", "ScriptConfig", "Update"]] = Field(
-        default=None, description="任务模式"
+    mode: Optional[TaskMode] = Field(default=None, description="任务模式")
+    trigger: TaskTriggerReason = Field(
+        default=TaskTriggerReason.MANUAL, description="任务触发原因"
     )
-    isCycle: bool = Field(default=False, description="是否为循环运行任务")
-    queueId: Optional[str] = Field(default=None, description="调度队列 ID")
     scriptId: Optional[str] = Field(default=None, description="脚本 ID")
     userId: Optional[str] = Field(default=None, description="用户 ID")
     stopping: bool = Field(default=False, description="任务是否正在停止")
@@ -760,16 +781,16 @@ class TaskStatusOut(OutBase):
 class WSTaskCompletedData(BaseModel):
     """任务完成消息数据 (type=task.completed)"""
 
+    task: TaskTreeData
     result: str = Field(..., description="任务结果描述")
     outcome: Literal["success", "error", "cancelled"] = Field(
         ..., description="机器可读的任务结果"
     )
     error: Optional[str] = Field(default=None, description="任务错误信息")
-    task_info: List[WSTaskScriptInfoData] = Field(..., description="任务信息全量快照")
 
 
 class WSTaskScriptStartedData(BaseModel):
-    """一次脚本执行的本地关联信息；同一循环任务的每轮使用新的 runId。"""
+    """一次托管执行的本地关联信息；同一循环任务的每轮使用新的 runId。"""
 
     taskId: str
     runId: str
@@ -781,27 +802,35 @@ class WSTaskScriptFinishedData(WSTaskScriptStartedData):
     outcome: Literal[
         "success", "failed", "skipped", "no_user", "incomplete", "error", "cancelled"
     ]
+    partialFailure: Literal["yes", "no", "unknown"] = "unknown"
 
 
 class WSTaskCreatedData(BaseModel):
     """新任务创建通知数据 (id=TaskManager, type=task.created)"""
 
+    trigger: TaskTriggerReason = TaskTriggerReason.MANUAL
     taskId: str = Field(..., description="新任务ID")
-    mode: Literal["AutoProxy", "ScriptConfig", "Update", "CycleRun"] = Field(
-        ..., description="任务模式, 与创建请求一致"
-    )
+    mode: TaskMode = Field(..., description="任务模式, 与创建请求一致")
     scripts: List[WSTaskScriptIdentityData] = Field(
-        default_factory=list, description="任务关联的脚本静态标识"
+        default_factory=list, description="任务关联的托管静态标识"
     )
-    queueId: Optional[str] = Field(default=None, description="所属调度队列ID")
     taskName: Optional[str] = Field(default=None, description="任务名称")
     taskType: Optional[str] = Field(default=None, description="任务类型")
+
+
+class WSFrontendCloseRequestedData(BaseModel):
+    """关闭/重启请求，以及自动退出期间需继续履行的唤醒计划。"""
+
+    automatic: bool = Field(default=False, description="是否为队列完成后自动退出")
+    nextWakeAt: Optional[AwareDatetime] = Field(
+        default=None, description="最近的未来系统唤醒时刻"
+    )
 
 
 class WSPowerCountdownData(BaseModel):
     """电源倒计时更新数据 (id=Main, type=power.countdown.updated)"""
 
-    operation: str = Field(..., description="待执行的电源操作")
+    operation: PowerSignal = Field(..., description="待执行的电源操作")
     remaining: int = Field(..., description="剩余秒数")
 
 
@@ -809,14 +838,14 @@ class PowerCountdownSnapshot(BaseModel):
     """当前电源倒计时 HTTP 初始快照。"""
 
     active: bool = Field(default=False, description="是否正在倒计时")
-    operation: Optional[str] = Field(default=None, description="待执行电源操作")
+    operation: Optional[PowerSignal] = Field(default=None, description="待执行电源操作")
     remaining: int = Field(default=0, ge=0, description="剩余秒数")
 
 
 class WSPowerSignData(BaseModel):
     """电源标志更新数据 (id=Main, type=power.sign.updated)"""
 
-    signal: str = Field(..., description="电源操作信号")
+    signal: PowerSignal = Field(..., description="电源操作信号")
 
 
 class WSDisplayMonitorRectData(BaseModel):
@@ -1129,8 +1158,8 @@ class HSRManagedConfigData(BaseModel):
     plan_owner: Literal["script", "user"] = Field(
         default="script",
         description=(
-            "任务计划的归属：script=脚本共享计划（保存到脚本配置），"
-            "user=该用户自己的计划（保存到用户配置）"
+            "任务计划的归属：script=托管共享计划（保存到托管配置），"
+            "user=该账号自己的独立计划（保存到账号配置）"
         ),
     )
     tasks: List[HSRManagedTask] = Field(default_factory=list, description="托管任务")
@@ -1153,7 +1182,7 @@ class HSRSRAProfilesData(BaseModel):
         default=False, description="档案目录是否可读且至少有一份档案"
     )
     unavailable_reason: Optional[str] = Field(default=None, description="不可用原因")
-    configured: str = Field(default="", description="脚本配置的档案 id；空串表示自动")
+    configured: str = Field(default="", description="托管配置的档案 id；空串表示自动")
     auto_id: str = Field(..., description="自动模式会选中的档案 id")
     selected: str = Field(..., description="当前实际生效的档案 id")
     fallback: bool = Field(
@@ -1321,7 +1350,7 @@ class MaaFWOptionInfo(BaseModel):
 class MaaFWTaskSnapshot(BaseModel):
     """ProjectInterface 预设转换出的任务快照，前三个字段的键都是任务 name。
 
-    与用户自己的任务快照同构。用户队列允许同一个任务加多份，那边的键是任务
+    与账号自己的任务快照同构。账号队列允许同一个任务加多份，那边的键是任务
     实例 id（首份就是任务 name）；预设里的重复任务会被折叠，因此这里只有 name。
     全局选项（global_option 及其子选项）的值不在 taskOptions 里，在 globalOptions。
     """
@@ -1381,12 +1410,12 @@ class MaaFWInterfacePreviewData(BaseModel):
 
 
 class MaaFWEmbeddedSourceItem(BaseModel):
-    scriptId: str = Field(..., description="可作为克隆来源的 MFW 脚本 ID")
-    name: str = Field(default="", description="脚本名")
-    type: str = Field(default="MaaFW", description="脚本类型（MaaFW / M9A / MSS）")
+    scriptId: str = Field(..., description="可作为克隆来源的 MFW 托管 ID")
+    name: str = Field(default="", description="托管名")
+    type: str = Field(default="MaaFW", description="托管类型（MaaFW / M9A / MSS）")
     projectName: str = Field(default="", description="副本 interface 里的项目名")
     version: str = Field(default="", description="副本 interface 里的版本")
-    busy: bool = Field(default=False, description="源脚本正在运行，此刻不能克隆")
+    busy: bool = Field(default=False, description="源托管正在运行，此刻不能克隆")
 
 
 class MaaFWEmbeddedProjection(BaseModel):
@@ -1440,7 +1469,7 @@ class MaaFWShellInstanceItem(BaseModel):
     name: str = Field(..., description="外壳里的实例名")
     userName: str = Field(
         ...,
-        description="导入后的用户名（与已有用户、同名实例重名时带「 (2)」这类后缀）",
+        description="导入后的账号名（与已有账号、同名实例重名时带「 (2)」这类后缀）",
     )
     source: Literal["MFAAvalonia", "MXU", "MFW-PyQt6"] = Field(
         ..., description="实例来自哪个外壳"
@@ -1468,9 +1497,9 @@ class MaaFWShellInstanceImportItem(BaseModel):
     success: bool = Field(default=False, description="是否导入成功")
     userId: str = Field(
         default="",
-        description="用户 ID：建成新用户时就是它，覆盖已有用户时是那个用户",
+        description="账号 ID：建成新账号时就是它，覆盖已有账号时是那个账号",
     )
-    name: str = Field(default="", description="用户名")
+    name: str = Field(default="", description="账号名")
     importedTaskCount: int = Field(default=0, description="导入进队列的任务数")
     skipped: List[str] = Field(
         default_factory=list, description="当前项目里对不上、没导入的任务 / 选项 / 取值"
@@ -1505,6 +1534,44 @@ class MaaFWProjectUpdateData(BaseModel):
     )
     skippedReason: Optional[str] = Field(
         default=None, description="未执行更新的原因（无 rid、已最新、锁被占等）"
+    )
+
+
+class MaaFWProjectUpdateJobResult(BaseModel):
+    code: int = Field(
+        default=200,
+        description="与 /maafw/update 响应的 code 同义：200 为成功，其余为失败",
+    )
+    message: str = Field(default="", description="结果摘要；失败时为原因")
+    data: Optional[MaaFWProjectUpdateData] = Field(
+        default=None, description="与 /maafw/update 响应的 data 相同；失败时可能为空"
+    )
+
+
+class MaaFWProjectUpdateJobData(BaseModel):
+    """该托管当前或最近一次手动更新（apply）。只在后端进程内保留：下一次手动更新开始
+    或后端重启即被替换 / 清空。"""
+
+    state: Literal["idle", "running", "finished"] = Field(
+        default="idle",
+        description="idle 本次后端启动以来没有手动更新；running 正在更新；finished 已结束",
+    )
+    jobId: Optional[str] = Field(
+        default=None, description="这次手动更新的唯一作业 ID；idle 时为空"
+    )
+    startedAt: Optional[str] = Field(default=None, description="开始时间（ISO 8601）")
+    finishedAt: Optional[str] = Field(
+        default=None, description="结束时间（ISO 8601）；进行中为空"
+    )
+    events: list[WSMaaFWProjectUpdateProgressData] = Field(
+        default_factory=list,
+        description=(
+            "已推送过的进度事件（与 WS maafw.project-update.progress 同一结构），"
+            "按顺序重放即可还原更新过程面板；同阶段连续的进度只留最新一条，日志行只留最近的"
+        ),
+    )
+    result: Optional[MaaFWProjectUpdateJobResult] = Field(
+        default=None, description="结束后的结果；进行中为空"
     )
 
 
@@ -1583,10 +1650,10 @@ class ObsReplayCheckOut(OutBase):
 
 class WebhookInBase(BaseModel):
     scriptId: Optional[str] = Field(
-        default=None, description="所属脚本ID, 获取全局设置的Webhook数据时无需携带"
+        default=None, description="所属托管ID, 获取全局设置的Webhook数据时无需携带"
     )
     userId: Optional[str] = Field(
-        default=None, description="所属用户ID, 获取全局设置的Webhook数据时无需携带"
+        default=None, description="所属账号ID, 获取全局设置的Webhook数据时无需携带"
     )
 
 
@@ -1646,7 +1713,25 @@ class MSSPlanKey(BaseModel):
     FightTimes: int = Field(default=1, ge=1, le=99, description="自定义快速作战次数")
 
 
+# 托管管理多个路由共用的请求契约。
+
+
+class ScriptDeleteIn(BaseModel):
+    scriptId: str = Field(..., description="托管ID")
+
+
+class UserInBase(BaseModel):
+    scriptId: str = Field(..., description="所属托管ID")
+
+
+class UserDeleteIn(UserInBase):
+    userId: str = Field(..., description="账号ID")
+
+
 __all__ = [
+    "ScriptDeleteIn",
+    "UserInBase",
+    "UserDeleteIn",
     "HistoryCounterValue",
     "HistoryCounterStatistic",
     "HistorySnapshotStatistic",
@@ -1695,20 +1780,19 @@ __all__ = [
     "WSSystemNoticeData",
     "WSAvdUpdateProgressData",
     "WSEmulatorOperationData",
-    "WSTaskUserInfoData",
-    "WSTaskScriptInfoData",
-    "WSTaskCyclePreviewData",
     "WSTaskInfoUpdatedData",
     "WSTaskLogUpdatedData",
     "WSTaskScriptIdentityData",
     "TaskRuntimeSnapshotItem",
     "TaskRuntimeSnapshot",
+    "ScriptStatusOverviewItem",
     "TaskStatusOut",
     "WSTaskCompletedData",
     "WSTaskCreatedData",
     "WSTaskScriptStartedData",
     "WSTaskScriptFinishedData",
     "WSPowerCountdownData",
+    "WSFrontendCloseRequestedData",
     "PowerCountdownSnapshot",
     "WSPowerSignData",
     "WSDisplayMonitorRectData",

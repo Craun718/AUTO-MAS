@@ -4,12 +4,11 @@
       <a-col :xs="24" :sm="10">
         <a-form-item name="IfAutoCollect">
           <template #label>
-            <span class="form-label">
-              {{ t('edit.maaEndAutoCollectEnabled') }}
-              <a-tooltip :title="t('edit.maaEndAutoCollectEnabledHint')">
-                <QuestionCircleOutlined class="help-icon" />
-              </a-tooltip>
-            </span>
+            <FieldLabelWithHint
+              :text="t('core.edit.maaEndAutoCollectEnabled')"
+              :hint="t('core.edit.maaEndAutoCollectEnabledHint')"
+              variant="form"
+            />
           </template>
           <a-switch :checked="enabled" :disabled="loading" @change="handleEnabledChange" />
         </a-form-item>
@@ -17,12 +16,11 @@
       <a-col v-if="enabled" :xs="24" :sm="14">
         <a-form-item name="AutoCollectMode">
           <template #label>
-            <span class="form-label">
-              {{ t('edit.maaEndAutoCollectMode') }}
-              <a-tooltip :title="modeHint">
-                <QuestionCircleOutlined class="help-icon" />
-              </a-tooltip>
-            </span>
+            <FieldLabelWithHint
+              :text="t('core.edit.maaEndAutoCollectMode')"
+              :hint="modeHint"
+              variant="form"
+            />
           </template>
           <a-select
             :value="mode"
@@ -35,7 +33,7 @@
     </a-row>
 
     <a-form-item v-if="enabled">
-      <a-alert type="info" show-icon :message="t('edit.maaEndCollectInventoryHint')" />
+      <a-alert type="info" show-icon :message="t('core.edit.maaEndCollectInventoryHint')" />
     </a-form-item>
 
     <a-spin v-if="enabled" :spinning="optionsLoading" class="collect-options">
@@ -43,7 +41,7 @@
         v-if="!optionsLoading && !groups.length"
         type="warning"
         show-icon
-        :message="t('edit.maaEndAutoCollectOptionsUnavailable')"
+        :message="t('core.edit.maaEndAutoCollectOptionsUnavailable')"
       />
       <div class="route-panel-list">
         <div v-for="panel in groups" :key="panel.value" class="route-panel">
@@ -52,7 +50,7 @@
               [panel.regionLabel, panel.label].filter(Boolean).join(' · ')
             }}</span>
             <span class="route-panel-count">{{
-              t('edit.maaEndRouteSelectedCount', {
+              t('core.edit.maaEndRouteSelectedCount', {
                 n: panelValues(panel).length,
                 m: panel.options.length,
               })
@@ -68,36 +66,28 @@
                     panel.options.map(option => String(option.value))
                   )
                 "
-                >{{ t('edit.maaEndRouteSelectAll') }}</a-button
+                >{{ t('core.edit.maaEndRouteSelectAll') }}</a-button
               >
               <a-button
                 type="link"
                 size="small"
                 :disabled="controlsDisabled"
                 @click="applyValues(panel, [])"
-                >{{ t('edit.maaEndRouteClear') }}</a-button
+                >{{ t('core.edit.maaEndRouteClear') }}</a-button
               >
             </span>
           </div>
           <div class="route-card-grid">
-            <button
+            <a-checkbox
               v-for="option in panel.options"
               :key="String(option.value)"
-              type="button"
-              role="switch"
               class="route-card"
-              :class="{
-                'route-card-skipped': !selectedValues(panel).includes(String(option.value)),
-              }"
-              :aria-checked="selectedValues(panel).includes(String(option.value))"
+              :checked="selectedValues(panel).includes(String(option.value))"
               :disabled="controlsDisabled"
-              @click="toggleRoute(panel, String(option.value))"
+              @change="toggleRoute(panel, String(option.value))"
             >
               <span class="route-card-label">{{ option.label }}</span>
-              <span class="route-lamp-area" aria-hidden="true">
-                <span class="route-lamp" />
-              </span>
-            </button>
+            </a-checkbox>
           </div>
         </div>
       </div>
@@ -106,9 +96,9 @@
 </template>
 
 <script setup lang="ts">
+import FieldLabelWithHint from '@/components/FieldLabelWithHint.vue'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { QuestionCircleOutlined } from '@ant-design/icons-vue'
 import type { MaaEndAutoCollectGroup } from '@/api'
 import type { MaaEndTaskConfig } from '@/types/script'
 import {
@@ -139,8 +129,8 @@ const modeOptions = computed(() =>
 )
 const modeHint = computed(() =>
   mode.value === 'Concentrated'
-    ? t('edit.maaEndAutoCollectModeConcentratedHint')
-    : t('edit.maaEndAutoCollectModeDistributedHint')
+    ? t('core.edit.maaEndAutoCollectModeConcentratedHint')
+    : t('core.edit.maaEndAutoCollectModeDistributedHint')
 )
 
 const selectedValues = (panel: MaaEndAutoCollectGroup): string[] =>
@@ -175,18 +165,6 @@ const handleModeChange = (value: MaaEndAutoCollectMode) =>
 </script>
 
 <style scoped>
-.form-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.help-icon {
-  color: var(--ant-color-text-tertiary);
-  font-size: 14px;
-  cursor: help;
-}
-
 .route-panel-list {
   display: flex;
   flex-direction: column;
@@ -239,32 +217,26 @@ const handleModeChange = (value: MaaEndAutoCollectMode) =>
 
 .route-card {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 8px;
   min-width: 0;
   min-height: 44px;
   padding: 6px 12px;
   border: 1px solid var(--ant-color-border-secondary);
   border-radius: 8px;
   background: var(--ant-color-bg-container);
-  color: var(--ant-color-text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
   transition: background-color 0.2s ease;
 }
 
-.route-card:hover:not(:disabled) {
+.route-card:hover:not(.ant-checkbox-wrapper-disabled) {
   background: var(--ant-color-fill-quaternary);
 }
 
-.route-card:focus-visible {
+.route-card:focus-within {
   outline: 2px solid var(--ant-color-primary);
   outline-offset: -2px;
 }
 
-.route-card:disabled {
+.route-card.ant-checkbox-wrapper-disabled {
   cursor: not-allowed;
   opacity: 0.5;
 }
@@ -272,28 +244,5 @@ const handleModeChange = (value: MaaEndAutoCollectMode) =>
 .route-card-label {
   min-width: 0;
   overflow-wrap: anywhere;
-}
-
-.route-card-skipped .route-card-label {
-  color: var(--ant-color-text-tertiary);
-}
-
-.route-lamp-area {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-}
-
-.route-lamp {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--ant-color-success);
-}
-
-.route-card-skipped .route-lamp {
-  background: var(--ant-color-fill-secondary);
 }
 </style>

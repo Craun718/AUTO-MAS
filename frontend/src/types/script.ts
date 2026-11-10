@@ -3,6 +3,7 @@ import type {
   HSRConfig,
   HSRConfig_TaskMapping,
   MaaConfig,
+  MaaEndConfig_Update,
   GeneralConfig,
   SrcConfig,
   ScriptCreateIn,
@@ -31,7 +32,9 @@ export interface MAAScriptConfig {
   Info: DraftGroup<NonNullable<MaaConfig['Info']>, 'Path'>
   Run: DraftGroup<NonNullable<MaaConfig['Run']>>
   Emulator: DraftGroup<NonNullable<MaaConfig['Emulator']>>
-  Update: DraftGroup<Pick<NonNullable<MaaConfig['Update']>, 'TakeoverEnabled' | 'MirrorChyanCDK'>>
+  Update: DraftGroup<
+    Pick<NonNullable<MaaConfig['Update']>, 'TakeoverEnabled' | 'MirrorChyanCDK' | 'Channel'>
+  >
 }
 
 export interface GeneralScriptConfig {
@@ -42,6 +45,7 @@ export interface GeneralScriptConfig {
 }
 
 export interface SRCScriptConfig {
+  Update: DraftGroup<NonNullable<SrcConfig['Update']>>
   Info: DraftGroup<NonNullable<SrcConfig['Info']>, 'Path'>
   Run: DraftGroup<NonNullable<SrcConfig['Run']>>
   Emulator: DraftGroup<NonNullable<SrcConfig['Emulator']>>
@@ -70,6 +74,7 @@ export type MaaEndTaskConfig = MaaEndTaskSwitchConfig & {
 
 // MaaEnd脚本配置
 export interface MaaEndScriptConfig {
+  Update: MaaEndConfig_Update
   Info: {
     Name: string
     Path: string | null
@@ -81,6 +86,8 @@ export interface MaaEndScriptConfig {
     RunTimesLimit: number
     AccountSwitchMethod: 'MAS' | 'MAAEND'
     TaskTransitionMethod: 'NoAction' | 'ExitGame'
+    IfSaveLogBundle: boolean
+    LogBundlePath: string | null
   }
   Game: {
     ControllerType: string | null
@@ -91,6 +98,8 @@ export interface MaaEndScriptConfig {
     WaitTime: number
     EmulatorId: string
     EmulatorIndex: string
+    RestoreAutoHDR: 'Unchanged' | 'Disable' | 'Enable'
+    AutoHDR: 'Unchanged' | 'Disable' | 'Enable'
     SetResolution: boolean
     CloseOnFinish: boolean
     RestoreDisplayType: 'Window' | 'Fullscreen'
@@ -115,6 +124,9 @@ export type MaaFWAutoUpdateMode = 'Off' | 'BeforeRun' | 'AfterRun'
 
 /** 游戏客户端更新：不检查 / 只检查（落后时本次失败并提示手动更新）/ 自动下载安装。 */
 export type MaaFWGameUpdateMode = 'Off' | 'Check' | 'AutoInstall'
+
+/** B 服登录方式：Project 由脚本自己的启动任务登录；Mas 由 MAS 完成登录后交给脚本运行（仅 M9A）。 */
+export type MaaFWLoginMode = 'Project' | 'Mas'
 
 export interface MaaFWScriptConfig {
   Info: {
@@ -172,11 +184,6 @@ export interface MaaFWScriptConfig {
      * 留空跟随全局（设置 → 其他 → 网络代理），兜底在后端合并，前端不做预填。
      */
     ProxyAddress: string
-    /**
-     * @deprecated 后端已改用 AutoUpdateMode；旧配置可能只有这个字段，仅供读取时映射，
-     * 前端不再写入。见 useMaaFWProjectUpdate.resolveAutoUpdateMode。
-     */
-    IfAutoUpdate?: boolean
   }
   /**
    * 内嵌副本：运行、预览、更新都在 AUTO-MAS 自己投影出的瘦副本上。
@@ -210,6 +217,8 @@ export interface MaaFWScriptConfig {
     LoopGuard: boolean
     /** 只有 flavor 支持游戏更新（M9A）时才在编辑页出现；通用 MaaFW 后端不读。 */
     GameUpdateMode: MaaFWGameUpdateMode
+    /** 只有 M9A 有：B 服登录方式；Mas 时登录由 MAS 完成，账号填登录记录里的完整昵称。 */
+    LoginMode?: MaaFWLoginMode
   }
   /**
    * 阶段性保留：manager.py 仍从 Selection.* 读取运行范围。
@@ -248,6 +257,16 @@ export interface MaaFWTaskSnapshot {
   globalOptions?: Record<string, MaaFWTaskOptionValue>
   /** 用户给某一份实例起的显示名（只影响显示，不改任务 name）；没改过名的实例不在里面 */
   taskLabels?: Record<string, string>
+  /**
+   * 用户给某一份实例设的运行日：`weekdays` 是 ISO 星期（1=周一 … 7=周日），升序去重。
+   * 七天全选（不限制）的实例不在里面；一项都没有时不写这个键
+   */
+  taskSchedules?: Record<string, MaaFWTaskSchedule>
+}
+
+/** 一份实例的运行日 */
+export interface MaaFWTaskSchedule {
+  weekdays: number[]
 }
 
 /** 任务队列里的一项：同名任务可以有多份，靠 `id` 区分。 */

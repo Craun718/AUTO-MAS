@@ -418,6 +418,23 @@ export async function seedRealProfile(sourceRoot, dataRoot, env) {
   }
 }
 
+export async function seedBrowserHistory(dataRoot, { real, inPlace }) {
+  if (real || inPlace) return
+  const script = path.join(frontendRoot, 'e2e', 'fixtures', 'seed-history.py')
+  const child = spawn('uv', ['run', '--project', repositoryRoot, '--no-sync', 'python', script], {
+    cwd: dataRoot,
+    stdio: 'inherit',
+    windowsHide: true,
+    env: { ...process.env, AUTO_MAS_ENV: 'development' },
+  })
+  await new Promise((resolve, reject) => {
+    child.once('error', reject)
+    child.once('exit', code =>
+      code === 0 ? resolve() : reject(new Error(`历史种子写入失败: ${code}`))
+    )
+  })
+}
+
 export function parseLauncherArgs(argv, env = process.env) {
   return {
     inPlace: argv.includes('--in-place') || env.AUTO_MAS_E2E_IN_PLACE === '1',
@@ -465,8 +482,23 @@ async function main() {
       }
       // 其他配置由隔离根按默认值新建，不复制本机工具、签到账号或启动队列。
       await mkdir(path.join(dataRoot, 'config'), { recursive: true })
+      if (!real) {
+        // 非真实流程使用有效的空公告缓存，避免当天线上维护把失败验证改成跳过。
+        await writeFile(
+          // 空数据根从 v1.11 初始化，交给正常升级流程生成 setting.yaml。
+          path.join(dataRoot, 'config', 'Config.json'),
+          JSON.stringify({
+            Data: {
+              Maintenance: JSON.stringify({ schema_version: 1, games: {} }),
+              LastMaintenanceUpdated: new Date().toISOString(),
+            },
+          }),
+          'utf8'
+        )
+      }
       console.warn(`[e2e] 隔离数据根 ${dataRoot}${keepRoot ? '（跑完保留）' : '（跑完删除）'}`)
     }
+    await seedBrowserHistory(dataRoot, { real, inPlace })
     // 真实模式以所选配置为准，清空未使用的模拟器变量，避免沿用上次运行的目标。
     const selectedEnv = Object.fromEntries(
       Object.entries({

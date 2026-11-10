@@ -21,25 +21,18 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
+import app.core.notify.report as _node_report
 from app.config import ConfigCollection, config_manager
-from app.core import Config
-from app.core.ws import Publisher, protocol
+from app.core import Config, Notify, Publisher
+from app.core.ws import protocol
 from app.models.config import OkNteConfig, OkNteUserConfig
-from app.models.notification_report import TaskResultReport
+from app.models.notification.report import TaskResultReport, UserReportText
 from app.models.schema import WSTaskNoticeData
 from app.models.task import ScriptItem, UserItem
 from app.task.manager_base import ScriptManagerBase
 from app.task.proxy_helpers import user_uses_native_base, user_uses_quick_config
-from app.tools.push_log import build_user_result_text, mirror_report_to_dispatch
-from app.utils import ProcessManager, get_logger
-from app.utils.constants import TASK_MODE_ZH
-from app.utils.io import (
-    clear_native_config_snapshot,
-    commit_native_config_snapshot,
-    force_rmtree,
-    recover_native_config,
-    swap_in_dir,
-)
+from app.utils import LOG_TYPE_ERROR, TASK_MODE_ZH, ProcessManager, get_logger, log_box
+from app.utils import io as _utils_io
 
 from .AutoProxy import AutoProxyTask
 from .ScriptConfig import ScriptConfigTask
@@ -55,6 +48,9 @@ METHOD_BOOK: dict[str, type[AutoProxyTask | ScriptConfigTask]] = {
 
 class OkNteManager(ScriptManagerBase):
     """OK-NTE 控制器（ok-script 线）"""
+
+    maintenance_message = "异环正在维护"
+    # 公告数据尚未接入，沿用 AutoProxy 的游戏画面检测。
 
     def __init__(self, script_info: ScriptItem):
         super().__init__()
@@ -74,15 +70,15 @@ class OkNteManager(ScriptManagerBase):
         self.crashed = False
 
     async def check(self) -> str:
-        if self.task_info.mode not in METHOD_BOOK:
+        if self.execution_mode not in METHOD_BOOK:
             return "不支持的任务模式, 请检查任务配置！"
 
         script_uid = uuid.UUID(self.script_info.script_id)
         script_config = Config.ScriptConfig[script_uid]
         if not isinstance(script_config, OkNteConfig):
-            return "脚本配置类型错误, 不是 OK-NTE 类型"
+            return "托管配置类型错误, 不是 OK-NTE 类型"
 
-        if self.task_info.mode == "ScriptConfig":
+        if self.execution_mode == "ScriptConfig":
             if (
                 not script_config.Info.RootPath
                 or not script_config.Info.RootPath.is_dir()
@@ -99,18 +95,20 @@ class OkNteManager(ScriptManagerBase):
                 try:
                     user_uid = uuid.UUID(self.task_info.user_id)
                 except ValueError:
-                    return "OK-NTE 用户不存在，请刷新后重试"
+                    return "OK-NTE 账号不存在，请刷新后重试"
                 if user_uid not in script_config.UserData:
-                    return "OK-NTE 用户不存在，请刷新后重试"
+                    return "OK-NTE 账号不存在，请刷新后重试"
 
-        # AutoProxy 模式只做用户列表可用性校验；逐用户配置文件检查放到 AutoProxyTask.check()
-        if self.task_info.mode == "AutoProxy":
+        # AutoProxy 模式只做账号列表可用性校验；逐账号配置文件检查放到 AutoProxyTask.check()
+        if self.execution_mode == "AutoProxy":
             if not self.script_info.user_list:
-                self.script_info.user_list = self.build_proxy_user_list(
-                    Config.ScriptConfig[script_uid].UserData.items()
+                await self.script_info.set_users(
+                    self.build_proxy_user_list(
+                        Config.ScriptConfig[script_uid].UserData.items()
+                    )
                 )
             if not self.script_info.user_list:
-                return "当前没有可执行的用户，请先添加并启用用户"
+                return "当前没有可执行的账号，请先添加并启用账号"
 
         return "Pass"
 
@@ -120,31 +118,31 @@ class OkNteManager(ScriptManagerBase):
         script_uid = uuid.UUID(self.script_info.script_id)
         self.config_locks[
             Config.ScriptConfig[script_uid].uid
-        ] = await Config.ScriptConfig[script_uid].lock_x()
+        ] = await self.lock_script_config(Config.ScriptConfig[script_uid])
         script_config = Config.ScriptConfig[script_uid]
         if not isinstance(script_config, OkNteConfig):
-            raise TypeError("脚本配置类型错误")
+            raise TypeError("托管配置类型错误")
 
         self.script_config = script_config
-        # X 锁覆盖用户集合，运行时直接修改原配置。
+        # X 锁覆盖账号集合，运行时直接修改原配置。
         self.user_config = self.script_config.UserData
-        logger.success(f"{self.script_info.script_id} 已锁定，OK-NTE 用户配置已提取")
+        logger.success(f"{self.script_info.script_id} 已锁定，OK-NTE 账号配置已提取")
 
-        if self.task_info.mode == "ScriptConfig":
+        if self.execution_mode == "ScriptConfig":
             target_user_id = self.task_info.user_id or "Default"
             target_user_name = ""
             with suppress(ValueError):
                 target_user_uid = uuid.UUID(target_user_id)
                 if target_user_uid in self.user_config:
                     target_user_name = self.user_config[target_user_uid].Info.Name
-            self.script_info.user_list = [
-                UserItem(user_id=target_user_id, name=target_user_name, status="等待")
-            ]
+            await self.script_info.set_users(
+                [UserItem(user_id=target_user_id, name=target_user_name, status="等待")]
+            )
         else:
-            # 构建用户列表：遍历脚本用户，筛选启用且剩余天数不为 0 的；
-            # 单独运行指定了用户时只保留该用户
-            self.script_info.user_list = self.build_proxy_user_list(
-                self.user_config.items()
+            # 构建账号列表：遍历脚本账号，筛选启用且剩余天数不为 0 的；
+            # 单独运行指定了用户时只保留该账号
+            await self.script_info.set_users(
+                self.build_proxy_user_list(self.user_config.items())
             )
 
         # Enabled=游戏管理总开关；LaunchBeforeTask/CloseOnFinish=启动与收尾子项（可单独开启）
@@ -155,7 +153,7 @@ class OkNteManager(ScriptManagerBase):
         ):
             self.game_manager = ProcessManager()
 
-        if self.task_info.mode in ("AutoProxy", "ScriptConfig"):
+        if self.execution_mode in ("AutoProxy", "ScriptConfig"):
             script_config_path = self.script_config.Script.ConfigPath
             if script_config_path is None:
                 raise ValueError("ConfigPath未配置，请检查路径设置")
@@ -165,7 +163,7 @@ class OkNteManager(ScriptManagerBase):
             if self.script_config_path.exists():
                 self.had_original_script_config = True
                 if self.script_config.Script.ConfigPathMode == "Folder":
-                    commit_native_config_snapshot(
+                    _utils_io.commit_native_config_snapshot(
                         self.temp_path,
                         self.script_config_path,
                         script_id=self.script_info.script_id,
@@ -175,8 +173,8 @@ class OkNteManager(ScriptManagerBase):
                     shutil.copy(self.script_config_path, self.temp_path / "config.temp")
 
             # 任务级一次性归档 ok-nte 原生配置（项目级池，指纹去重，失败不
-            # 阻断任务）：原生配置物理上跨用户共享，只代表「本轮任务动手前」
-            # 的脚本原生状态——set_oknte 里按用户/重试归档会把上一轮下发的
+            # 阻断任务）：原生配置物理上跨账号共享，只代表「本轮任务动手前」
+            # 的脚本原生状态——set_oknte 里按账号/重试归档会把上一轮下发的
             # MAS 配置误当原生内容挤进保留池，必须在任何下发前归档这一次
             with suppress(Exception):
                 archive_native_backup(
@@ -186,7 +184,7 @@ class OkNteManager(ScriptManagerBase):
     def _recover_previous_run(self) -> None:
         """处置上次崩溃残留的原始配置快照。"""
 
-        result = recover_native_config(
+        result = _utils_io.recover_native_config(
             self.temp_path,
             self.script_config_path,
             expected_script_id=self.script_info.script_id,
@@ -204,7 +202,7 @@ class OkNteManager(ScriptManagerBase):
 
     async def _restore_script_config_from_temp(self) -> None:
         if not (
-            self.task_info.mode in ("AutoProxy", "ScriptConfig")
+            self.execution_mode in ("AutoProxy", "ScriptConfig")
             and self.temp_path
             and self.temp_path.exists()
             and self.script_config_path
@@ -213,7 +211,7 @@ class OkNteManager(ScriptManagerBase):
             return
         # 复原属于收尾清理, 失败不应掩盖任务本身的异常, 也不应中断后续解锁与回写
         try:
-            if self.task_info.mode == "ScriptConfig" and not self.task_info.view_only:
+            if self.execution_mode == "ScriptConfig" and not self.task_info.view_only:
                 user_id = self.task_info.user_id
                 if user_id and user_id != "Default":
                     cfg = self.user_config[uuid.UUID(user_id)]
@@ -224,10 +222,10 @@ class OkNteManager(ScriptManagerBase):
                     logger.info(
                         f"清理任务期写入的 OK-NTE 脚本配置目录: {self.script_config_path}"
                     )
-                    force_rmtree(self.script_config_path)
+                    _utils_io.force_rmtree(self.script_config_path)
                 else:
                     logger.info(f"复原 OK-NTE 脚本配置文件: {self.temp_path}")
-                    swap_in_dir(self.temp_path, self.script_config_path)
+                    _utils_io.swap_in_dir(self.temp_path, self.script_config_path)
             elif self.script_config.Script.ConfigPathMode == "File":
                 if (self.temp_path / "config.temp").exists():
                     logger.info(
@@ -243,12 +241,12 @@ class OkNteManager(ScriptManagerBase):
         except Exception as e:
             logger.opt(exception=True).warning(f"复原 OK-NTE 脚本配置失败: {e}")
         finally:
-            clear_native_config_snapshot(self.temp_path)
+            _utils_io.clear_native_config_snapshot(self.temp_path)
 
     async def main_task(self):
         self.check_result = await self.check()
         if self.check_result != "Pass":
-            self.script_info.status = "异常"
+            await self.script_info.set_state(status="异常")
             await Publisher.send(
                 id=self.task_info.task_id,
                 type=protocol.TASK_NOTICE,
@@ -258,14 +256,15 @@ class OkNteManager(ScriptManagerBase):
 
         await self.prepare()
         if self.script_config is None or self.user_config is None:
-            raise RuntimeError("OK-NTE 用户配置未完成初始化")
+            raise RuntimeError("OK-NTE 账号配置未完成初始化")
 
-        method_cls = METHOD_BOOK[self.task_info.mode]
-        for self.script_info.current_index in range(len(self.script_info.user_list)):
+        method_cls = METHOD_BOOK[self.execution_mode]
+        for _runtime_user_index in range(len(self.script_info.user_list)):
             # 查看会话（view_only）仅 ScriptConfig 模式支持：只读打开原生 GUI
+            await self.script_info.set_current_index(_runtime_user_index)
             current_user = self.script_info.user_list[self.script_info.current_index]
             if (
-                self.task_info.mode == "AutoProxy"
+                self.execution_mode == "AutoProxy"
                 and not await self.check_user_before_run(
                     current_user, self.user_config[uuid.UUID(current_user.user_id)]
                 )
@@ -277,7 +276,7 @@ class OkNteManager(ScriptManagerBase):
                 user_config=self.user_config,  # type: ignore[arg-type]
                 game_manager=self.game_manager,
             )
-            if self.task_info.mode == "ScriptConfig":
+            if self.execution_mode == "ScriptConfig":
                 kwargs["view_only"] = self.task_info.view_only
             method = method_cls(**kwargs)
 
@@ -299,44 +298,49 @@ class OkNteManager(ScriptManagerBase):
         try:
             await self._restore_script_config_from_temp()
 
-            if self.task_info.mode == "AutoProxy" and self.user_config is not None:
+            if self.execution_mode == "AutoProxy" and self.user_config is not None:
                 await config_manager.flush()
 
             if self.crashed:
-                self.script_info.status = "异常"
+                await self.script_info.set_state(status="异常")
                 return
 
             if self.check_result != "Pass" and not any(
                 user.status == "完成" for user in self.script_info.user_list
             ):
-                self.script_info.status = "异常"
+                await self.script_info.set_state(status="异常")
                 return
 
             if any(user.status == "异常" for user in self.script_info.user_list):
-                self.script_info.status = "异常"
+                await self.script_info.set_state(status="异常")
             elif self.all_users_maintenance_skipped:
                 # 画面检测把全部用户判为维护跳过时（公告通道未覆盖的场景），
                 # 整体状态记「跳过」而非「完成」
-                self.script_info.status = "跳过"
+                await self.script_info.set_state(status="跳过")
             else:
-                self.script_info.status = "完成"
+                await self.script_info.set_state(status="完成")
 
-            if self.task_info.mode == "AutoProxy":
+            if self.execution_mode == "AutoProxy":
                 summary = self.collect_user_results()
 
-                title = f"{datetime.now().strftime('%m-%d')} | {self.script_info.name or '空白'}的{TASK_MODE_ZH[self.task_info.mode]}任务报告"
-                # 按用户交错组装「用户结果行 + 该用户节点详情」：
-                # 多账号任务时各用户节点归属清晰，不再全部平铺。
-                # 「失败」类型仅在本次任务存在未完成用户时纳入报告，
+                title = f"{datetime.now().strftime('%m-%d')} | {self.script_info.name or '空白'}的{TASK_MODE_ZH[self.execution_mode]}任务报告"
+                # 按账号交错组装「账号结果行 + 该账号节点详情」：
+                # 多账号任务时各账号节点归属清晰，不再全部平铺。
+                # 「失败」类型仅在本次任务存在未完成账号时纳入报告，
                 # 与 SendTaskResultTime 的「仅失败时」推送策略自然配合（对齐 ok-ww/通用脚本）。
                 # 关闭「是否采集节点详情」的用户在 AutoProxy 侧未启 log_box，push_log
                 # 为空，自然只有结果行。
                 has_uncompleted = summary.uncompleted_count > 0
-                user_result_text = build_user_result_text(
-                    self.script_info.user_list, has_uncompleted
+                user_result_text = self._render_user_results(
+                    has_uncompleted=has_uncompleted
                 )
                 # 报告正文整块镜像进调度台，未配置推送的用户也能看到节点详情
-                mirror_report_to_dispatch(self.script_info, user_result_text)
+                if user_result_text:
+                    await self.script_info.set_log(
+                        f"{self.script_info.log}\n{user_result_text}"
+                        if self.script_info.log
+                        else user_result_text
+                    )
                 result = self.build_proxy_report(result_text=user_result_text)
 
                 try:
@@ -344,7 +348,7 @@ class OkNteManager(ScriptManagerBase):
                         # 全员维护跳过：推维护通知而非常规代理报告（对齐 MaaEnd）
                         await self.notify_maintenance()
                     else:
-                        await self.task_info.notifications.push_proxy_result(
+                        await Notify.push_proxy_result(
                             title=title,
                             report=TaskResultReport.from_message(result),
                             task_info=self.task_info,
@@ -368,18 +372,47 @@ class OkNteManager(ScriptManagerBase):
 
     async def on_crash(self, e: Exception):
         self.crashed = True
-        self.script_info.status = "异常"
+        await self.script_info.set_state(status="异常")
         logger.opt(exception=True).warning(f"OK-NTE任务出现异常: {e}")
 
         await self._restore_script_config_from_temp()
 
         try:
-            if self.task_info.mode == "AutoProxy" and self.user_config is not None:
+            if self.execution_mode == "AutoProxy" and self.user_config is not None:
                 await config_manager.flush()
         except Exception:
-            logger.opt(exception=True).warning("on_crash 保存用户配置失败")
+            logger.opt(exception=True).warning("on_crash 保存账号配置失败")
         await Publisher.send(
             id=self.task_info.task_id,
             type=protocol.TASK_NOTICE,
             data=WSTaskNoticeData(level="error", message=f"OK-NTE任务出现异常: {e}"),
         )
+
+    def _render_user_results(self, *, has_uncompleted: bool) -> str:
+        """本专项选择报告条目和展示模式，公共服务只负责排版。"""
+        _report_rows = []
+        for _report_user in self.script_info.user_list:
+            _entries = [
+                item
+                if isinstance(item, log_box.LogEntry)
+                else log_box.LogEntry.from_legacy(item)
+                for item in self.user_state(_report_user).push_log
+                if (item.log_type if isinstance(item, log_box.LogEntry) else item[0])
+                != LOG_TYPE_ERROR
+                or has_uncompleted
+            ]
+            _mode = self.user_state(_report_user).push_log_mode
+            if _mode == "关闭":
+                _details = []
+            elif _mode == "汇总":
+                _details = _node_report.render_aggregate_push_log(_entries)
+            else:
+                _details = _node_report.render_scatter_push_log(_entries)
+            _report_rows.append(
+                UserReportText(
+                    name=_report_user.name,
+                    result=_report_user.result,
+                    detail_lines=tuple(_details),
+                )
+            )
+        return _node_report.render_user_result_text(_report_rows)

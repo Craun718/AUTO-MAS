@@ -1,7 +1,10 @@
-import { onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, provide, readonly, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Service, type CultivatePreviewOut } from '@/api'
+import { Service, type CultivatePreviewOut, type MaaUserConfig } from '@/api'
 import { useMaaCultivateImportApi } from '@/composables/useMaaCultivateImportApi'
+import { useMaaCultivateDataApi } from '@/composables/useMaaCultivateDataApi'
+import { cultivateDataRefreshKey } from './cultivateDataRefresh'
+import { cultivateManagementKey } from './cultivateManagement'
 import {
   mergeCultivateTargets,
   normalizeCultivateCatalog,
@@ -18,10 +21,11 @@ interface CultivationOptions {
     CultivateTargets: string
     CultivateSklandAccount: string
     CultivateSklandUid: string
+    CultivateAllOwned: boolean
   }
   isInitializing: () => boolean
   isLocked: () => boolean
-  saveTargets: (targets: string) => Promise<boolean>
+  saveField: (key: string, value: unknown) => Promise<boolean>
   trackEdit: <T>(edit: () => Promise<T>) => Promise<T>
 }
 
@@ -30,6 +34,7 @@ export function useMaaCultivation(options: CultivationOptions) {
   const { scriptId } = options
   const { t } = useI18n()
   const { parseImport } = useMaaCultivateImportApi()
+  const dataApi = useMaaCultivateDataApi()
   const logger = window.electronAPI.getLogger('MAA 干员养成')
   // 干员养成选择器目录（一图流全量表，含技能/模组名称目录与可达档位，随快照缓存）
   const cultivateOperatorCatalog = ref<CultivateOperatorCatalogEntry[]>([])
@@ -50,6 +55,8 @@ export function useMaaCultivation(options: CultivationOptions) {
   const cultivatePreviewLoading = ref(false)
   const cultivatePreviewError = ref('')
   let cultivatePreviewSeq = 0
+  const refreshing = ref(false)
+  let disposed = false
 
   const resetCultivatePreview = () => {
     cultivatePreviewSeq++
@@ -58,6 +65,7 @@ export function useMaaCultivation(options: CultivationOptions) {
     cultivatePreviewError.value = ''
   }
   onScopeDispose(() => {
+    disposed = true
     cultivateOperatorCatalogSeq++
     cultivatePreviewSeq++
   })
@@ -96,7 +104,8 @@ export function useMaaCultivation(options: CultivationOptions) {
   ): Promise<CultivateImportResult> =>
     options.trackEdit(async () => {
       const userId = options.getUserId()
-      if (!userId || options.isLocked()) throw new Error(t('edit.maaCultivateImportUnavailable'))
+      if (!userId || options.isLocked())
+        throw new Error(t('core.edit.maaCultivateImportUnavailable'))
       const imported =
         format === 'clipboard'
           ? await parseImport(scriptId, content)
@@ -107,8 +116,11 @@ export function useMaaCultivation(options: CultivationOptions) {
       )
       const result = { ...merged.result, skipped: imported.skippedMessages }
       if (!result.operatorIds.length) return result
-      const saved = await options.saveTargets(serializeCultivateTargets(merged.rows))
-      if (!saved) throw new Error(t('edit.couldNotSaveUser'))
+      const saved = await options.saveField(
+        'Task.CultivateTargets',
+        serializeCultivateTargets(merged.rows)
+      )
+      if (!saved) throw new Error(t('core.edit.couldNotSaveUser'))
       // 导入可包含已满级、被选择器过滤的干员，补回其名称和技能目录。
       const additions = normalizeCultivateCatalog(imported.data ?? [])
       const importedIds = new Set(additions.map(item => item.value))
@@ -194,6 +206,74 @@ export function useMaaCultivation(options: CultivationOptions) {
       if (seq === cultivatePreviewSeq) cultivatePreviewLoading.value = false
     }
   }
+
+  // 开启保存和回读期间仍允许编辑目标；迟到快照不得撤销新的编辑。
+  let cultivateTargetsVersion = 0
+  watch(
+    () => options.task().CultivateTargets,
+    () => cultivateTargetsVersion++,
+    { flush: 'sync' }
+  )
+  const managing = ref(false)
+  provide(cultivateManagementKey, {
+    managed: computed(() => options.task().CultivateAllOwned ?? false),
+    managing: readonly(managing),
+    setManaged: async enabled => {
+      if (managing.value || disposed || options.isLocked() || !options.getUserId()) return
+      managing.value = true
+      try {
+        await options.trackEdit(async () => {
+          const userId = options.getUserId()
+          const targetsVersion = cultivateTargetsVersion
+          const saved = await options.saveField('Task.CultivateAllOwned', enabled)
+          if (!saved || !enabled) return
+          // 开启托管会由后端同步补入目标；只回读目标，不覆盖其他表单草稿。
+          const response = await Service.getUserApiScriptsUserGetPost({ scriptId, userId })
+          if (disposed || userId !== options.getUserId()) return
+          const task = (response.data[userId] as MaaUserConfig | undefined)?.Task
+          if (response.code !== 200 || !task?.CultivateTargets)
+            throw new Error('Could not reload cultivation targets')
+          if (targetsVersion === cultivateTargetsVersion) {
+            options.task().CultivateTargets = task.CultivateTargets
+          }
+          await loadCultivateOperatorOptions()
+        })
+      } finally {
+        managing.value = false
+      }
+    },
+  })
+
+  provide(cultivateDataRefreshKey, {
+    refreshing: readonly(refreshing),
+    refresh: async () => {
+      const userId = options.getUserId()
+      if (refreshing.value || !userId || disposed) return 'cancelled'
+      refreshing.value = true
+      // 作废刷新前的响应；失败仍保留已经显示的目录和预览。
+      const catalogSeq = ++cultivateOperatorCatalogSeq
+      cultivatePreviewSeq++
+      cultivateOperatorOptionsLoading.value = true
+      cultivatePreviewLoading.value = false
+      try {
+        await dataApi.refresh(scriptId)
+        if (disposed || userId !== options.getUserId()) return 'cancelled'
+        await Promise.all([
+          loadCultivateOperatorOptions(),
+          loadCultivatePreview(options.task().CultivateTargets),
+        ])
+        if (disposed || userId !== options.getUserId()) return 'cancelled'
+        return cultivateOperatorOptionsError.value || cultivatePreviewError.value
+          ? 'partial'
+          : 'success'
+      } finally {
+        if (catalogSeq === cultivateOperatorCatalogSeq) {
+          cultivateOperatorOptionsLoading.value = false
+        }
+        refreshing.value = false
+      }
+    },
+  })
 
   return {
     cultivateOperatorCatalog,

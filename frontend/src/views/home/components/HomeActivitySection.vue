@@ -1,5 +1,5 @@
 <template>
-  <a-card :title="section.title" class="activity-section">
+  <a-card :title="section.title" class="activity-section app-page-surface">
     <template #extra>
       <div class="card-extra">
         <a-typography-link
@@ -11,7 +11,7 @@
           @click="handleExternalLink"
           >{{ section.source.label }}</a-typography-link
         >
-        <a-tag v-if="section.stale" color="orange">{{ t('home.sra.stale') }}</a-tag>
+        <a-tag v-if="section.stale" color="orange">{{ t('core.home.sra.stale') }}</a-tag>
         <a-button
           v-if="section.refresh"
           type="text"
@@ -88,7 +88,7 @@
         />
       </li>
     </ul>
-    <a-empty v-else-if="section.available && section.emptyText" :description="section.emptyText" />
+    <NoData v-else-if="section.available && section.emptyText" :description="section.emptyText" />
   </a-card>
 </template>
 
@@ -122,12 +122,10 @@ const handleBoundary = (time: number) => {
 }
 .activity-section :deep(.ant-card-head) {
   flex-wrap: wrap;
-  padding: 0 16px;
 }
 .activity-section :deep(.ant-card-head-wrapper) {
   flex-wrap: wrap;
   gap: 8px;
-  padding: 12px 0;
 }
 .activity-section :deep(.ant-card-head-title) {
   flex-basis: auto;

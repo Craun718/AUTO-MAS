@@ -4,20 +4,20 @@
     <GuiSessionMask
       :open="showMaaConfigMask"
       :icon="SettingOutlined"
-      :title="t('edit.maaConfigurationProgress')"
-      :description="`${t('edit.maaConfigurationThisUser')}\n${t('edit.clickSaveSettingsWhen')}`"
+      :title="t('core.edit.maaConfigurationProgress')"
+      :description="`${t('core.edit.maaConfigurationThisUser')}\n${t('core.edit.clickSaveSettingsWhen')}`"
     >
       <template #actions>
         <a-button v-if="maaTaskId" type="primary" size="large" @click="handleSaveMAAConfig">
-          {{ t('edit.saveConfiguration') }}
+          {{ t('core.edit.saveConfiguration') }}
         </a-button>
       </template>
     </GuiSessionMask>
     <GuiSessionMask
       :open="showMaaViewMask"
       :icon="EyeOutlined"
-      :title="t('edit.maaViewingTitle')"
-      :description="`${t('edit.maaViewingDesc')}\n${t('edit.maaViewingDesc2')}`"
+      :title="t('core.edit.maaViewingTitle')"
+      :description="`${t('core.edit.maaViewingDesc')}\n${t('core.edit.maaViewingDesc2')}`"
     >
       <template #actions>
         <a-button
@@ -27,21 +27,19 @@
           :loading="stoppingMaaConfig"
           @click="handleCloseMaaView"
         >
-          {{ t('edit.maaViewClose') }}
+          {{ t('core.edit.maaViewClose') }}
         </a-button>
       </template>
     </GuiSessionMask>
-    <!-- 头部组件 -->
-    <MAAUserEditHeader
+    <UserEditHeader
       v-if="!cultivationPage"
       :script-id="scriptId"
       :script-name="scriptName"
       :is-edit="isEdit"
-      :leaving="leavingPage"
-      :loading="loading"
-      :config-locked="configLocked || editorBusy"
+      script-edit-segment="maa"
       :user-id="userId"
-      @handle-cancel="handleCancel"
+      :cancel-loading="leavingPage"
+      @cancel="handleCancel"
     />
 
     <!-- 干员养成独立页面：页面壳自带页头/总览/标签页 -->
@@ -91,7 +89,7 @@
 
           <!-- 配置文件来源：base 三态 ⊕ overlay 两态，与 MaaEnd / Okww 共用同一套面板 -->
           <a-flex class="section-header" align="center" wrap="wrap" gap="small">
-            <h3>{{ t('edit.configurationSource') }}</h3>
+            <h3>{{ t('core.edit.configurationSource') }}</h3>
           </a-flex>
           <GeneralConfigModeSelector
             :model-value="formData.Info.Base"
@@ -99,7 +97,7 @@
             :disabled="loading"
             :quick-config="formData.Info.IfQuickConfig"
             :quick-config-disabled="loading || isInitializing"
-            :alert-message="t('edit.configSourceHintBase')"
+            :alert-message="t('core.edit.configSourceHintBase')"
             :show-gui-hint="false"
             @change="handleConfigModeChange"
             @quick-config-change="handleQuickConfigChange"
@@ -123,11 +121,11 @@
             wrap="wrap"
             gap="small"
           >
-            <h3>{{ t('edit.taskConfiguration') }}</h3>
+            <h3>{{ t('core.edit.taskConfiguration') }}</h3>
             <a-space>
               <a-button size="small" @click="openRestoreModal">
                 <template #icon><HistoryOutlined /></template>
-                {{ t('edit.configRestoreTitle') }}
+                {{ t('core.edit.configRestoreTitle') }}
               </a-button>
             </a-space>
           </a-flex>
@@ -137,6 +135,7 @@
             :loading="loading"
             :stage-options="stageOptions"
             :activity-stages="activityStages"
+            :activity-template="activityTemplate"
             :activity-stage-loading="activityStageLoading"
             :activity-stage-error="activityStageError"
             :depot-item-options="depotItemOptions"
@@ -164,9 +163,10 @@
               <StageConfigSection
                 v-model:form-data="formData"
                 :loading="loading"
-                :stage-mode-options="stageModeOptions"
+                :stage-mode-options="displayStageModeOptions"
                 :stage-options="stageOptions"
                 :is-plan-mode="isPlanMode"
+                :plan-status="planStatus === 'ready' && !planModeConfig ? 'error' : planStatus"
                 :display-medicine-numb="displayMedicineNumb"
                 :display-series-numb="displaySeriesNumb"
                 :display-stage="displayStage"
@@ -221,14 +221,14 @@
       :script-name="MAA_DISPLAY_NAME"
       :targets="restoreTargets"
       :api="restoreApi"
-      :script-desc="t('edit.maaConfigRestoreScriptDesc')"
+      :script-desc="t('core.edit.maaConfigRestoreScriptDesc')"
       :on-detail="handleRestoreView"
     >
       <!-- mas 备份为任务配置侧车、native 备份为 gui 文件摘要，共用文件集插槽 -->
       <template #preview="{ raw }">
-        <a-empty
+        <NoData
           v-if="!previewFiles(raw).length"
-          :description="t('edit.configRestorePreviewEmpty')"
+          :description="t('core.edit.configRestorePreviewEmpty')"
         />
         <div v-else>
           <template v-for="f in previewFiles(raw)" :key="f.name">
@@ -247,6 +247,7 @@
 
 <script setup lang="ts">
 import ConfigLockPanel from '@/components/ConfigLockPanel.vue'
+import UserEditHeader from '@/components/UserEditHeader.vue'
 import CultivationPage from '@/views/MAAUserEdit/CultivationPage.vue'
 import { useScriptConfigLock } from '@/composables/useScriptConfigLock'
 import { useI18n } from 'vue-i18n'
@@ -263,25 +264,25 @@ import { useMaaDepotStageCandidates } from '@/composables/useMaaDepotStageCandid
 import { AdapterSetupService as Service } from '@/composables/useAdapterSetupApi'
 import type { CultivatePreviewOut } from '@/api'
 import { PlanComboxIn } from '@/api/models/PlanComboxIn.ts'
-import { getWeekdayInTimezone } from '@/utils/dateUtils.ts'
-import type { HomeOverviewResponse } from '@/types/home.ts'
+import { useMaaStageOptions } from '@/views/MAAUserEdit/useMaaStageOptions'
+import { useMaaPlanData } from '@/views/MAAUserEdit/useMaaPlanData'
+import { useMaaGameDay } from '@/views/MAAUserEdit/useMaaGameDay'
 
 const logger = window.electronAPI.getLogger('MAA用户编辑')
 
 // 导入拆分的组件
-import MAAUserEditHeader from '@/views/MAAUserEdit/MAAUserEditHeader.vue'
 import BasicInfoSection from '@/views/MAAUserEdit/BasicInfoSection.vue'
 import GeneralConfigModeSelector from '@/views/EditView/User/GeneralConfigModeSelector.vue'
 import ConfigActionsSection from '@/views/EditView/User/ConfigActionsSection.vue'
 import StageConfigSection from '@/views/MAAUserEdit/StageConfigSection.vue'
 import TaskPipelineSection from '@/views/MAAUserEdit/TaskPipelineSection.vue'
 import { summarizeFight } from '@/views/MAAUserEdit/taskSummaries'
-import { getDepotMaintainPreset } from '@/views/MAAUserEdit/depotMaintainPresets'
-import { getEventDepotPresets } from '@/views/MAAUserEdit/eventDepotMaintainPresets'
+import { getDefaultMAAUserData } from '@/views/MAAUserEdit/userDefaults'
 import { useDepotMaintainPlanEditor } from '@/views/MAAUserEdit/useDepotMaintainPlanEditor'
 import { useMAAFieldSave } from '@/views/MAAUserEdit/useMAAFieldSave'
 import { useMAAEditorLifecycle } from '@/views/MAAUserEdit/useMAAEditorLifecycle'
-import { getGameDayOffset } from '@/views/MAAUserEdit/periodMarkers'
+import { getCurrentMaaPlan } from '@/views/MAAUserEdit/maaPlanCurrent'
+import type { MaaPlanConfig } from '@/api'
 import { useMaaCultivation } from '@/views/MAAUserEdit/useMaaCultivation'
 import UserNotifyConfig from '@/components/UserNotifyConfig.vue'
 import ExtraScriptSection from '@/components/ExtraScriptSection.vue'
@@ -321,7 +322,7 @@ const loading = computed(
 const scriptId = route.params.scriptId as string
 let userId = route.params.userId as string
 const isEdit = ref(!!userId) // 使用 ref 以便在创建后更新
-const { configLocked } = useScriptConfigLock(() => scriptId)
+const { configLocked } = useScriptConfigLock(() => ({ scriptId, userId }))
 
 // 脚本信息
 const scriptName = ref('')
@@ -360,44 +361,30 @@ const serverOptions = [
   { label: '繁中服（txwy）', value: 'txwy' },
 ]
 
-// 关卡选项
-const stageOptions = ref<any[]>([{ label: t('edit.none'), value: '' }])
-const activityStageLoading = ref(false)
-const activityStageError = ref('')
-const stageOverviewByServer = ref<HomeOverviewResponse['StageByServer']>({})
-const activityStages = computed(() => {
-  const server = formData.Info.Server === 'Bilibili' ? 'Official' : formData.Info.Server
-  return stageOverviewByServer.value[server]?.Activity ?? []
-})
-
-// 判断值是否为自定义关卡
-const isCustomStage = (value: string) => {
-  if (!value || value === '' || value === '-') return false
-
-  // 检查是否在从API加载的关卡列表中
-  const predefinedStage = stageOptions.value.find(
-    option => option.value === value && !option.isCustom
-  )
-
-  return !predefinedStage
-}
+const {
+  stageOptions,
+  activityStages,
+  activityTemplate,
+  activityStageLoading,
+  activityStageError,
+  appendConfiguredCustomStages,
+  applyServerStageOptions,
+  loadActivityStageOptions,
+} = useMaaStageOptions(() => formData)
 
 // 关卡配置模式选项
-const stageModeOptions = ref<any[]>([{ label: t('edit.fixed'), value: 'Fixed' }])
+const stageModeOptions = ref<any[]>([{ label: t('core.edit.fixed'), value: 'Fixed' }])
 
 // 计划模式状态
 const isPlanMode = computed(() => {
   return formData.Stage.StageMode !== 'Fixed'
 })
-const planModeConfig = ref<any>(null)
-// 新增：存储完整的计划数据用于悬浮提示
-const fullPlanData = ref<any>(null)
 
 // 新增：生成计划表悬浮提示内容的函数
 const getPlanTooltip = (fieldName: string) => {
   if (!fullPlanData.value || !isPlanMode.value) return ''
 
-  const planData = fullPlanData.value
+  const planData: any = fullPlanData.value
   const mode = planData.Info?.Mode || 'ALL'
 
   if (mode === 'ALL') {
@@ -535,116 +522,6 @@ const displayStage3 = computed({
   },
 })
 
-// 获取计划当前配置
-const getPlanCurrentConfig = (planData: any) => {
-  if (!planData) return null
-
-  const mode = planData.Info?.Mode || 'ALL'
-
-  if (mode === 'ALL') {
-    return planData.ALL || null
-  } else if (mode === 'Weekly') {
-    // 按用户区服的游戏日时区取今天是星期几（已经是数字0-6），与后端计划表取值一致
-    const todayWeekday = getWeekdayInTimezone(getGameDayOffset(formData.Info.Server))
-
-    const weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-    const today = weekdays[todayWeekday]
-
-    logger.debug(`计划表周模式调试: 
-      游戏日星期几: ${todayWeekday},
-      星期: ${today},
-      计划数据: ${JSON.stringify(planData)}`)
-
-    // 优先使用今天的配置，如果没有或为空则使用ALL配置
-    const todayConfig = planData[today]
-
-    if (todayConfig && typeof todayConfig === 'object' && Object.keys(todayConfig).length > 0) {
-      logger.debug(`使用今日配置: ${JSON.stringify(todayConfig)}`)
-      return todayConfig
-    }
-
-    const allConfig = planData.ALL || null
-    logger.debug(`使用ALL配置: ${JSON.stringify(allConfig)}`)
-    return allConfig
-  }
-
-  logger.debug('计划模式未知，返回null')
-  return null
-}
-
-// MAA脚本默认用户数据
-const getDefaultMAAUserData = () => ({
-  Info: {
-    Name: '',
-    Id: '',
-    Password: '',
-    Server: 'Official',
-    RemainedDay: -1,
-    IfScriptBeforeTask: false,
-    ScriptBeforeTask: '',
-    IfScriptAfterTask: false,
-    ScriptAfterTask: '',
-    Notes: '',
-    Status: true,
-    Base: 'shared',
-    IfQuickConfig: true,
-  },
-  Stage: {
-    StageMode: 'Fixed',
-    MedicineNumb: 0,
-    SeriesNumb: '0',
-    Stage: '1-7',
-    Stage_1: '',
-    Stage_2: '',
-    Stage_3: '',
-  },
-  Task: {
-    IfStartUp: true,
-    Annihilation: 'Annihilation',
-    AnnihilationStartWeekday: 'Monday',
-    InfrastMode: 'Normal',
-    InfrastName: '',
-    IfInfrast: true,
-    IfFight: true,
-    IfMall: true,
-    IfAward: true,
-    IfSwitchTheme: false,
-    IfRecruit: true,
-    IfDepotMaintain: true,
-    DepotMaintainPlans: JSON.stringify(getDepotMaintainPreset('all')),
-    IfEventDepotMaintain: true,
-    EventDepotMaintainPlans: JSON.stringify(getEventDepotPresets()),
-    IfCultivate: false,
-    IfGreenTicketStore: false,
-    IfActivityFirst: false,
-    ActivityStageIndex: 1,
-    CultivateTargets: '[]',
-    CultivateAutoRaise: false,
-    CultivateSkipDuringActivity: false,
-    CultivateSkipDuringResourceCollection: false,
-    CultivateSklandAccount: '',
-    CultivateSklandUid: '',
-  },
-  Notify: {
-    Enabled: false,
-    ToAddress: '',
-    IfSendMail: false,
-    IfSendSixStar: false,
-    IfSendStatistic: false,
-    IfServerChan: false,
-    ServerChanKey: '',
-    ServerChanChannel: '',
-    ServerChanTag: '',
-  },
-  Data: {
-    LastProxyDate: '2000-01-01T00:00:00+04:00',
-    ProxyTimes: 0,
-    CultivateNotice: '',
-    StaminaPipelineVersion: 1,
-    StaminaPipelineBackup: '{}',
-  },
-})
-
 // 创建扁平化的表单数据，用于表单验证
 const formData = reactive({
   // 扁平化的验证字段
@@ -654,26 +531,60 @@ const formData = reactive({
   ...getDefaultMAAUserData(),
 })
 
+const { data: fullPlanData, status: planStatus } = useMaaPlanData(
+  () => formData.Stage.StageMode,
+  id => getPlans(id, { silent: true }),
+  error =>
+    logger.error(`加载计划配置失败: ${error instanceof Error ? error.message : String(error)}`)
+)
+const displayStageModeOptions = computed(() => {
+  const mode = formData.Stage.StageMode
+  if (!mode || mode === 'Fixed' || stageModeOptions.value.some(option => option.value === mode)) {
+    return stageModeOptions.value
+  }
+  const planName = fullPlanData.value?.Info?.Name
+  const label =
+    planName ||
+    t(
+      planStatus.value === 'error'
+        ? 'core.edit.couldNotLoadPlan'
+        : planStatus.value === 'ready'
+          ? 'core.edit.fromPlan'
+          : 'core.edit.loadingConfiguration'
+    )
+  return [...stageModeOptions.value, { label, value: mode, disabled: true }]
+})
+const gameDayNow = useMaaGameDay(() => formData.Info.Server)
+const planModeConfig = computed(() =>
+  getCurrentMaaPlan(
+    fullPlanData.value as MaaPlanConfig | null,
+    formData.Info.Server,
+    gameDayNow.value
+  )
+)
+
 // 折叠态摘要：不展开也能确认当前生效的关卡配置
 const fightSummary = computed(() =>
-  summarizeFight({
-    enabled: formData.Task.IfFight,
-    planLabel: isPlanMode.value
-      ? stageModeOptions.value.find(option => option.value === formData.Stage.StageMode)?.label ||
-        formData.Stage.StageMode
-      : '',
-    stage: displayStage.value,
-    series: displaySeriesNumb.value,
-    medicine: displayMedicineNumb.value ?? 0,
-  })
+  isPlanMode.value && (!planModeConfig.value || planStatus.value !== 'ready')
+    ? ''
+    : summarizeFight({
+        enabled: formData.Task.IfFight,
+        planLabel: isPlanMode.value
+          ? displayStageModeOptions.value.find(option => option.value === formData.Stage.StageMode)
+              ?.label || ''
+          : '',
+        stage: displayStage.value,
+        series: displaySeriesNumb.value,
+        medicine: displayMedicineNumb.value ?? 0,
+      })
 )
 
 // 表单验证规则
 const rules = computed(() => {
   const baseRules: Record<string, Rule[]> = {
     userName: [
-      { required: true, message: t('edit.enterUsername'), trigger: 'blur' },
-      { min: 1, max: 50, message: t('edit.usernameMustBe1'), trigger: 'blur' },
+      { required: true, message: t('core.edit.enterUsername'), trigger: 'blur' },
+      { min: 1, max: 50, message: t('core.edit.usernameMustBe1'), trigger: 'blur' },
     ],
   }
   return baseRules
@@ -736,7 +647,7 @@ const fieldSave = useMAAFieldSave({
     (key === 'Task.EventDepotMaintainPlans' && eventDepotPlanEditor.hasPendingEdits()),
   onFailure: () => {
     const errorMsg = userError.value
-    if (!errorMsg) message.error(t('edit.couldNotSaveUser'))
+    if (!errorMsg) message.error(t('core.edit.couldNotSaveUser'))
     logger.error(`保存失败: ${errorMsg || '用户 API 未返回成功'}`)
   },
   onError: error => {
@@ -768,7 +679,7 @@ const fieldSave = useMAAFieldSave({
 const { isSaving, saveField: handleFieldSave } = fieldSave
 
 const prepareCopilotAnalysis = async () => {
-  if (!(await fieldSave.flush())) throw new Error(t('edit.couldNotSaveUser'))
+  if (!(await fieldSave.flush())) throw new Error(t('core.edit.couldNotSaveUser'))
 }
 
 // 快速配置开关：与配置来源独立，真实保存
@@ -785,20 +696,20 @@ const maaConfigModeOptions: Array<{
 }> = [
   {
     value: 'shared',
-    title: t('edit.script'),
-    description: t('edit.useSharedScriptLevel'),
+    title: t('core.edit.script'),
+    description: t('core.edit.useSharedScriptLevel'),
     icon: 'file',
   },
   {
     value: 'independent',
-    title: t('edit.user'),
-    description: t('edit.useThisUserS'),
+    title: t('core.edit.user'),
+    description: t('core.edit.useThisUserS'),
     icon: 'database',
   },
   {
     value: 'native',
-    title: t('edit.directControl'),
-    description: t('edit.nativeConfigSourceDescription'),
+    title: t('core.edit.directControl'),
+    description: t('core.edit.nativeConfigSourceDescription'),
     icon: 'setting',
   },
 ]
@@ -827,13 +738,13 @@ const loadScriptInfo = async () => {
         await createUserImmediately()
       }
     } else {
-      if (!scriptApiError.value) message.error(t('edit.scriptDoesNotExist2'))
+      if (!scriptApiError.value) message.error(t('core.edit.scriptDoesNotExist2'))
       handleCancel()
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`加载脚本信息失败: ${errorMsg}`)
-    if (!scriptApiError.value) message.error(t('edit.couldNotLoadScript2'))
+    if (!scriptApiError.value) message.error(t('core.edit.couldNotLoadScript2'))
   }
 }
 
@@ -855,13 +766,13 @@ const createUserImmediately = async () => {
       // 加载新创建用户的数据
       await loadUserData()
     } else {
-      if (!userError.value) message.error(t('edit.couldNotCreateUser'))
+      if (!userError.value) message.error(t('core.edit.couldNotCreateUser'))
       handleCancel()
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`创建用户失败: ${errorMsg}`)
-    if (!userError.value) message.error(t('edit.couldNotCreateUser'))
+    if (!userError.value) message.error(t('core.edit.couldNotCreateUser'))
     handleCancel()
   }
 }
@@ -917,94 +828,19 @@ const loadUserData = async (): Promise<boolean> => {
         await Promise.all([loadCultivateOperatorOptions(), loadDepotInventory()])
         return true
       } else {
-        message.error(t('edit.userDoesNotExist'))
+        message.error(t('core.edit.userDoesNotExist'))
         handleCancel()
       }
     } else {
-      if (!userError.value) message.error(t('edit.couldNotFetchUser'))
+      if (!userError.value) message.error(t('core.edit.couldNotFetchUser'))
       handleCancel()
     }
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`加载用户数据失败: ${errorMsg}`)
-    if (!userError.value) message.error(t('edit.couldNotLoadUser2'))
+    if (!userError.value) message.error(t('core.edit.couldNotLoadUser2'))
   }
   return false
-}
-
-const appendConfiguredCustomStages = () => {
-  const stageFields = ['Stage', 'Stage_1', 'Stage_2', 'Stage_3']
-  stageFields.forEach(field => {
-    const stageValue = (formData.Stage as any)[field]
-    if (stageValue && isCustomStage(stageValue)) {
-      const exists = stageOptions.value.find((option: any) => option.value === stageValue)
-      if (!exists) {
-        stageOptions.value.push({
-          label: stageValue,
-          value: stageValue,
-          isCustom: true,
-        })
-      }
-    }
-  })
-}
-
-const applyServerStageOptions = () => {
-  const server = formData.Info.Server === 'Bilibili' ? 'Official' : formData.Info.Server
-  const stageOverview = stageOverviewByServer.value[server]
-  if (!stageOverview) {
-    stageOptions.value = []
-    return
-  }
-
-  stageOptions.value = stageOverview.Options.map(option => ({
-    ...option,
-    isCustom: false,
-  }))
-  appendConfiguredCustomStages()
-  activityStageError.value =
-    stageOverview.ActivityStatus === 'stale'
-      ? t('eventDepotPreview.staleData')
-      : stageOverview.ActivityStatus === 'unavailable'
-        ? t('eventDepotPreview.dataUnavailable')
-        : ''
-}
-
-const loadActivityStageOptions = async (refresh = false) => {
-  activityStageLoading.value = true
-  activityStageError.value = ''
-  try {
-    const response = await Service.getOverviewApiInfoGetOverviewPost(refresh)
-    if (response.code !== 200) {
-      activityStageError.value = response.message || t('eventDepotPreview.loadFailed')
-      return
-    }
-
-    const overview = response.data as Partial<HomeOverviewResponse> | undefined
-    if (!overview?.StageByServer) {
-      // 不能直接赋值: 字段缺席会把 stageOverviewByServer 的 {} 默认值抹成 undefined,
-      // 之后服务器切换的 watcher 一跑 applyServerStageOptions 就会整页崩
-      logger.error('活动关卡数据缺少 StageByServer 字段，后端版本可能与前端不匹配')
-      activityStageError.value = t('eventDepotPreview.invalidData')
-      return
-    }
-
-    for (const [server, stages] of Object.entries(overview.StageByServer)) {
-      const previous = stageOverviewByServer.value[server]
-      // 同区服暂不可用时保留上次成功的选项，避免目标显示被清空。
-      stageOverviewByServer.value[server] =
-        stages.ActivityStatus === 'unavailable' && previous
-          ? { ...previous, ActivityStatus: 'unavailable' }
-          : stages
-    }
-    applyServerStageOptions()
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error)
-    logger.error(`加载活动关卡失败: ${errorMsg}`)
-    activityStageError.value = t('eventDepotPreview.loadFailed')
-  } finally {
-    activityStageLoading.value = false
-  }
 }
 
 const loadDepotItemOptions = async () => {
@@ -1082,7 +918,7 @@ const {
   task: () => formData.Task,
   isInitializing: () => isInitializing.value,
   isLocked: () => configLocked.value,
-  saveTargets: targets => handleFieldSave('Task.CultivateTargets', targets),
+  saveField: handleFieldSave,
   trackEdit: edit => trackEdit(edit),
 })
 
@@ -1112,16 +948,16 @@ const handleInfrastPlanSelectChange = (index: number, label: string) =>
         index: index,
       })
       if (!result || result.code !== 200) {
-        message.error(t('edit.maaCustomInfrastPlanSelectFailed'))
+        message.error(t('core.edit.maaCustomInfrastPlanSelectFailed'))
         return
       }
       // 后端会把「自动」归一成第一班, 以返回值为准, 免得刷新前后显示不一致
       infrastPlanSelect.value = result.index ?? index
-      message.success(t('edit.maaCustomInfrastPlanSelected', { name: label }))
+      message.success(t('core.edit.maaCustomInfrastPlanSelected', { name: label }))
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`设置基建班次失败: ${errorMsg}`)
-      message.error(t('edit.maaCustomInfrastPlanSelectFailed'))
+      message.error(t('core.edit.maaCustomInfrastPlanSelectFailed'))
     }
   })
 
@@ -1129,7 +965,7 @@ const handleInfrastPlanSelectChange = (index: number, label: string) =>
 const selectAndImportInfrastructureConfig = () =>
   trackEdit(async () => {
     if (!isEdit.value) {
-      message.warning(t('edit.saveUserBeforeImporting'))
+      message.warning(t('core.edit.saveUserBeforeImporting'))
       return
     }
     if (configLocked.value) return
@@ -1137,13 +973,13 @@ const selectAndImportInfrastructureConfig = () =>
     try {
       // 选择文件
       const path = await window.electronAPI?.selectFile([
-        { name: t('edit.jsonFiles'), extensions: ['json'] },
-        { name: t('edit.allFiles'), extensions: ['*'] },
+        { name: t('core.edit.jsonFiles'), extensions: ['json'] },
+        { name: t('core.edit.allFiles'), extensions: ['*'] },
       ])
 
       if (path && path.length > 0) {
         if (configLocked.value) {
-          message.error(t('edit.configLocked'))
+          message.error(t('core.edit.configLocked'))
           return
         }
         infrastructureImporting.value = true
@@ -1160,18 +996,18 @@ const selectAndImportInfrastructureConfig = () =>
           const fileName = path[0].split('\\').pop()?.split('/').pop() || ''
           formData.Task.InfrastName = fileName.replace('.json', '')
 
-          message.success(t('edit.baseConfigurationImported'))
+          message.success(t('core.edit.baseConfigurationImported'))
 
           // 重新加载基建配置选项与当前班次
           await loadInfrastructureOptions()
         } else {
-          message.error(t('edit.couldNotImportBase'))
+          message.error(t('core.edit.couldNotImportBase'))
         }
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`基建配置导入失败: ${errorMsg}`)
-      message.error(t('edit.couldNotImportBase'))
+      message.error(t('core.edit.couldNotImportBase'))
     } finally {
       infrastructureImporting.value = false
     }
@@ -1275,14 +1111,14 @@ const {
   backup: () => ensureMaaBackup('mas'),
   onSaveError: error => {
     logger.error(`提交编辑失败: ${error instanceof Error ? error.message : String(error)}`)
-    if (!userError.value) message.error(t('edit.couldNotSaveUser'))
+    if (!userError.value) message.error(t('core.edit.couldNotSaveUser'))
   },
-  onStopFailure: () => message.error(t('edit.maaSessionStopFailed')),
-  onUnloadBlocked: () => message.warning(t('edit.maaEditorReloadBlocked')),
+  onStopFailure: () => message.error(t('core.edit.maaSessionStopFailed')),
+  onUnloadBlocked: () => message.warning(t('core.edit.maaEditorReloadBlocked')),
 })
 
 const handleMAAConfig = async () => {
-  await startConfiguration(userId)
+  await startConfiguration(userId, 'user')
 }
 
 // 编辑托管设置：MAA 编辑页自己管会话，离开本页的路由守卫会停会话。
@@ -1335,7 +1171,7 @@ const addStageToOptions = (stageName: string) => {
   // 检查是否已存在
   const exists = stageOptions.value.find((option: any) => option.value === trimmedName)
   if (exists) {
-    message.warning(t('edit.stageP0AlreadyExists', { p0: trimmedName }))
+    message.warning(t('core.edit.stageP0AlreadyExists', { p0: trimmedName }))
     return false
   }
 
@@ -1346,14 +1182,14 @@ const addStageToOptions = (stageName: string) => {
     isCustom: true,
   })
 
-  message.success(t('edit.customStageP0Added', { p0: trimmedName }))
+  message.success(t('core.edit.customStageP0Added', { p0: trimmedName }))
   return true
 }
 
 // 添加主关卡
 const addCustomStage = (stageName: string) => {
   if (!validateStageName(stageName)) {
-    message.error(t('edit.enterValidStageName'))
+    message.error(t('core.edit.enterValidStageName'))
     return
   }
 
@@ -1365,7 +1201,7 @@ const addCustomStage = (stageName: string) => {
 // 添加备选关卡-1
 const addCustomStage1 = (stageName: string) => {
   if (!validateStageName(stageName)) {
-    message.error(t('edit.enterValidStageName'))
+    message.error(t('core.edit.enterValidStageName'))
     return
   }
 
@@ -1377,7 +1213,7 @@ const addCustomStage1 = (stageName: string) => {
 // 添加备选关卡-2
 const addCustomStage2 = (stageName: string) => {
   if (!validateStageName(stageName)) {
-    message.error(t('edit.enterValidStageName'))
+    message.error(t('core.edit.enterValidStageName'))
     return
   }
 
@@ -1389,7 +1225,7 @@ const addCustomStage2 = (stageName: string) => {
 // 添加备选关卡-3
 const addCustomStage3 = (stageName: string) => {
   if (!validateStageName(stageName)) {
-    message.error(t('edit.enterValidStageName'))
+    message.error(t('core.edit.enterValidStageName'))
     return
   }
 
@@ -1471,12 +1307,12 @@ const restoreBackup = async (target: string, time: string, viewOnly = false, for
       if (target === 'mas' && !(await loadUserData())) return false
       return true
     },
-    viewOnly ? (target === 'mas' ? userId : scriptId) : undefined
+    viewOnly ? (target === 'mas' ? userId : scriptId) : undefined,
+    target === 'mas' ? 'user' : target === 'native' ? 'script' : 'unknown'
   )
-  if (restored && response) return response
   // 保留 409 给恢复基座执行损坏配置的二次确认；已恢复但重载/启动失败不能报成功。
-  if (response && response.code !== 200) return response
-  return { code: 400, message: t('edit.configRestoreFailed') }
+  if (response && (restored || response.code !== 200)) return response
+  return { code: 400, message: t('core.edit.configRestoreFailed') }
 }
 
 const openRestoreModal = () => {
@@ -1510,8 +1346,8 @@ const handleRestoreView = (
     const { title, paragraphs } = buildRestoreConfirm(
       t,
       {
-        title: t('edit.configRestoreDetailView'),
-        desc: t('edit.configRestoreDetailConfirm', { script: MAA_DISPLAY_NAME }),
+        title: t('core.edit.configRestoreDetailView'),
+        desc: t('core.edit.configRestoreDetailConfirm', { script: MAA_DISPLAY_NAME }),
       },
       item.base,
       currentMode
@@ -1525,11 +1361,11 @@ const handleRestoreView = (
         )
       ),
       okType: 'danger',
-      okText: t('edit.configRestoreConfirmOk'),
-      cancelText: t('edit.cancel'),
+      okText: t('core.edit.configRestoreConfirmOk'),
+      cancelText: t('core.edit.cancel'),
       onOk: async () => {
         if (configLocked.value) {
-          message.error(t('edit.configLocked'))
+          message.error(t('core.edit.configLocked'))
           resolve(false)
           return
         }
@@ -1537,11 +1373,11 @@ const handleRestoreView = (
         try {
           const resp = await restoreBackup(target, item.time, true)
           if (resp.code !== 200) {
-            throw new Error(resp.message || t('edit.configRestoreFailed'))
+            throw new Error(resp.message || t('core.edit.configRestoreFailed'))
           }
           resolve(true)
         } catch (e) {
-          message.error(e instanceof Error ? e.message : t('edit.configRestoreFailed'))
+          message.error(e instanceof Error ? e.message : t('core.edit.configRestoreFailed'))
           resolve(false)
         }
       },
@@ -1558,7 +1394,7 @@ const ensureMaaBackup = ensureBackup
 // 初始化加载
 onMounted(async () => {
   if (!scriptId) {
-    message.error(t('edit.missingScriptIdParameter'))
+    message.error(t('core.edit.missingScriptIdParameter'))
     handleCancel()
     return
   }
@@ -1579,64 +1415,6 @@ onMounted(async () => {
   } else {
     // 新建模式暂时不加载，等保存后再加载
   }
-
-  // 设置StageMode变化监听器
-  watch(
-    () => formData.Stage.StageMode,
-    async newStageMode => {
-      if (newStageMode === 'Fixed') {
-        // 切换到固定模式，清除计划配置
-        logger.debug('切换到固定模式')
-        planModeConfig.value = null
-      } else if (newStageMode && newStageMode !== '') {
-        // 切换到计划模式，加载计划配置
-        logger.debug(`开始加载计划配置: ${newStageMode}`)
-        try {
-          const response = await getPlans(newStageMode)
-
-          if (response && response.code === 200 && response.data[newStageMode]) {
-            const planData = response.data[newStageMode]
-
-            const currentConfig = getPlanCurrentConfig(planData)
-
-            planModeConfig.value = currentConfig
-            logger.debug('planModeConfig.value已更新')
-
-            // 新增：保存完整的计划数据用于悬浮提示
-            fullPlanData.value = planData
-            logger.debug('fullPlanData.value已更新')
-
-            // 只记 planId 与字段数，整份计划序列化进日志既慢又没人看
-            logger.info(
-              `计划配置加载成功: ${newStageMode}, 字段数=${Object.keys(currentConfig ?? {}).length}`
-            )
-
-            // 从stageModeOptions中查找对应的计划名称
-            const planOption = stageModeOptions.value.find(option => option.value === newStageMode)
-            const planName = planOption ? planOption.label : newStageMode
-
-            message.success(t('edit.switchedPlanModeP0', { p0: planName }))
-          } else {
-            logger.warn(`计划配置响应不完整: ${JSON.stringify({ response, newStageMode })}`)
-            message.warning(t('edit.couldNotLoadPlan'))
-            planModeConfig.value = null
-          }
-        } catch (error) {
-          // 只记录可序列化的错误信息，避免 "An object could not be cloned" 错误
-          const errorInfo = {
-            message: error instanceof Error ? error.message : String(error),
-            stack: error instanceof Error ? error.stack : undefined,
-            type: typeof error,
-            name: error instanceof Error ? error.name : error?.constructor?.name,
-          }
-          logger.error(`加载计划配置失败: ${JSON.stringify(errorInfo)}`)
-          message.error(t('edit.somethingWentWrongLoading'))
-          planModeConfig.value = null
-        }
-      }
-    },
-    { immediate: false }
-  )
 })
 </script>
 
@@ -1647,8 +1425,6 @@ onMounted(async () => {
   min-height: 240px;
 }
 .user-edit-container {
-  padding: 32px;
-  min-height: 100vh;
   background: var(--ant-color-bg-layout);
 }
 
@@ -1677,10 +1453,6 @@ onMounted(async () => {
 
 /* 响应式设计 */
 @media (max-width: 768px) {
-  .user-edit-container {
-    padding: 16px;
-  }
-
   .user-edit-content {
     max-width: 100%;
   }

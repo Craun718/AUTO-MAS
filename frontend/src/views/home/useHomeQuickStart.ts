@@ -1,9 +1,9 @@
+import { TaskMode } from '@/api'
 import { beginAnalyticsOperation } from '@/utils/analytics'
 import { translate as t } from '@/i18n'
 import { computed, ref } from 'vue'
 import { message } from 'ant-design-vue'
-import { TaskCreateIn } from '@/api/models/TaskCreateIn'
-import { Service } from '@/api/services/Service'
+import { configuredTaskRequest, fetchTaskTargets } from '@/composables/useTaskOptions'
 import { useAudioPlayer } from '@/composables/useAudioPlayer'
 import { getConfig, saveConfig } from '@/utils/config'
 import { navigateTo } from '@/router'
@@ -15,13 +15,13 @@ import {
   type HomeTaskOption,
 } from '@/views/home/homeQuickStartTasks'
 import { useHomeGreetingStore } from '@/stores/homeGreeting'
-import { useSchedulerLogic } from '@/views/scheduler/useSchedulerLogic'
+import { useSchedulerStore } from '@/stores/scheduler'
 import { useTaskApi } from '@/composables/useTaskApi'
 
 export const useHomeQuickStart = () => {
   const logger = window.electronAPI.getLogger('首页')
   const { playSound } = useAudioPlayer()
-  const { trackStartedTask } = useSchedulerLogic()
+  const { trackStartedTask } = useSchedulerStore()
   const { startTask } = useTaskApi()
 
   const homeGreeting = useHomeGreetingStore()
@@ -36,7 +36,7 @@ export const useHomeQuickStart = () => {
 
   const schedulerTaskOptions = ref<HomeTaskOption[]>([])
   const selectedHomeTaskIds = ref<string[]>([])
-  const selectedHomeMode = ref<TaskCreateIn.mode>(TaskCreateIn.mode.AUTO_PROXY)
+  const selectedHomeMode = ref<TaskMode>(TaskMode.AUTO_PROXY)
   let savedSelectedTaskIds: string[] = []
   let selectionTouched = false
   let selectionSaveQueue = Promise.resolve()
@@ -109,23 +109,23 @@ export const useHomeQuickStart = () => {
     schedulerTasksLoading.value = true
 
     try {
-      const response = await Service.getTaskComboxApiInfoComboxTaskPost()
-      if (response.code === 200 && Array.isArray(response.data)) {
+      const targets = await fetchTaskTargets()
+      if (Array.isArray(targets)) {
         schedulerTasksUnavailable.value = false
-        applyRealTaskOptions(toHomeTaskOptions(response.data))
+        applyRealTaskOptions(toHomeTaskOptions(targets))
         return
       }
 
       schedulerTasksUnavailable.value = true
       if (!options?.quiet) {
-        message.warning(t('home.quickStart.listUnavailable'))
+        message.warning(t('core.home.quickStart.listUnavailable'))
       }
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.warn(`获取首页任务列表失败: ${errorMsg}`)
       schedulerTasksUnavailable.value = true
       if (!options?.quiet) {
-        message.warning(t('home.quickStart.listUnavailable'))
+        message.warning(t('core.home.quickStart.listUnavailable'))
       }
     } finally {
       schedulerTasksLoading.value = false
@@ -143,7 +143,7 @@ export const useHomeQuickStart = () => {
 
     const taskIds = retainSelectedTaskIds(selectedHomeTaskIds.value, schedulerTaskOptions.value)
     if (!taskIds.length) {
-      message.error(t('home.quickStart.selectTask'))
+      message.error(t('core.home.quickStart.selectTask'))
       return
     }
 
@@ -152,16 +152,12 @@ export const useHomeQuickStart = () => {
       const outcome = await launchHomeTasks({
         taskIds,
         options: schedulerTaskOptions.value,
-        fallbackLabel: t('home.quickStart.fallbackLabel'),
-        failureReason: t('home.quickStart.startFailed'),
-        startTask: taskId =>
-          startTask(
-            {
-              taskId,
-              mode: selectedHomeMode.value,
-            },
-            { source: 'home' }
-          ),
+        fallbackLabel: t('core.home.quickStart.fallbackLabel'),
+        failureReason: t('core.home.quickStart.startFailed'),
+        startTask: async taskId =>
+          startTask(await configuredTaskRequest(taskId, selectedHomeMode.value), {
+            source: 'home',
+          }),
         onTaskStarted: result => {
           trackStartedTask({
             taskId: result.taskId,
@@ -179,7 +175,7 @@ export const useHomeQuickStart = () => {
 
       if (outcome.started.length) {
         message.success(
-          t('home.quickStart.startedCount', {
+          t('core.home.quickStart.startedCount', {
             p0: outcome.started.length,
             p1: taskIds.length,
           })
@@ -189,7 +185,7 @@ export const useHomeQuickStart = () => {
         const failureSummary = outcome.failed
           .map(failure => `${failure.taskLabel}: ${failure.reason}`)
           .join('; ')
-        message.error(t('home.quickStart.startFailedItems', { p0: failureSummary }))
+        message.error(t('core.home.quickStart.startFailedItems', { p0: failureSummary }))
       }
       if (outcome.started.length) {
         await navigateTo('/scheduler')
@@ -198,7 +194,7 @@ export const useHomeQuickStart = () => {
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       logger.error(`首页开始任务失败: ${errorMsg}`)
-      message.error(t('home.quickStart.startError'))
+      message.error(t('core.home.quickStart.startError'))
     } finally {
       startingHomeTask.value = false
     }

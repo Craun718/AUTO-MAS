@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import ClassVar, Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
+from app.core import Config
 from app.models.schema import (
     HistoryAggregate,
     HistoryAggregateError,
@@ -33,12 +34,13 @@ from app.models.schema import (
     HistoryRecordQuery,
     HistorySnapshotStatistic,
     HistoryStatistic,
+    HistoryStatus,
     HistoryStorageIssue,
     HistoryUserOverview,
     HistoryWrite,
 )
 from app.utils import get_logger
-from app.utils.io import read_file, write_file
+from app.utils import io as _utils_io
 
 logger = get_logger("历史记录")
 _T = TypeVar("_T")
@@ -146,8 +148,8 @@ class HistoryStore:
     def __init__(self) -> None:
         """初始化历史目录、数据库位置及异步操作状态。"""
 
-        self.root: Path = Path.cwd() / "history"
-        self.database: Path = Path.cwd() / "data/history.db"
+        self.root: Path = Config.history_path
+        self.database: Path = Config.data_path / "history.db"
         self._lock: asyncio.Lock = asyncio.Lock()
         self._workers: dict[asyncio.Future[object], threading.Event] = {}
         self._workers_changed: asyncio.Event = asyncio.Event()
@@ -455,7 +457,7 @@ class HistoryStore:
                     try:
                         if cancel.is_set():
                             raise HistoryStorageError("历史服务正在关闭，归档已停止")
-                        write_file(log_target, record.logs)
+                        _utils_io.write_file(log_target, record.logs)
                         log_path = f"{relative}/0.log"
                         fallback = None
                     except OSError as error:
@@ -528,24 +530,27 @@ class HistoryStore:
                             ),
                         ).close()
                         connection.commit()
-                        try:
-                            if cancel.is_set():
-                                raise HistoryStorageError(
-                                    "历史服务正在关闭，归档已停止"
+                        move_issue = None
+                        if source.archive_mode == "move":
+                            try:
+                                if cancel.is_set():
+                                    raise HistoryStorageError(
+                                        "历史服务正在关闭，归档已停止"
+                                    )
+                                _ = source.path.rename(target)
+                                attachment.saved_via = "move"
+                                attachment.available = True
+                            except OSError as error:
+                                move_issue = HistoryStorageIssue(
+                                    stage="move",
+                                    attachment_index=index,
+                                    source_path=str(source.path),
+                                    target_path=str(target),
+                                    error_type=type(error).__name__,
+                                    message=str(error),
                                 )
-                            _ = source.path.rename(target)
-                            attachment.saved_via = "move"
-                            attachment.available = True
-                        except OSError as error:
-                            move_issue = HistoryStorageIssue(
-                                stage="move",
-                                attachment_index=index,
-                                source_path=str(source.path),
-                                target_path=str(target),
-                                error_type=type(error).__name__,
-                                message=str(error),
-                            )
-                            errors.append(move_issue)
+                                errors.append(move_issue)
+                        if not attachment.available:
                             temporary = target.with_name(target.name + ".temp")
                             try:
                                 with (
@@ -570,7 +575,8 @@ class HistoryStore:
                                 _ = temporary.rename(target)
                                 attachment.saved_via = "copy"
                                 attachment.available = True
-                                move_issue.recovered = True
+                                if move_issue is not None:
+                                    move_issue.recovered = True
                             except OSError as copy_error:
                                 errors.append(
                                     HistoryStorageIssue(
@@ -599,17 +605,7 @@ class HistoryStore:
                     except OSError as error:
                         errors.append(
                             HistoryStorageIssue(
-                                stage="move",
-                                attachment_index=index,
-                                source_path=str(source.path),
-                                target_path=str(target),
-                                error_type=type(error).__name__,
-                                message=str(error),
-                            )
-                        )
-                        errors.append(
-                            HistoryStorageIssue(
-                                stage="copy",
+                                stage=source.archive_mode,
                                 attachment_index=index,
                                 source_path=str(source.path),
                                 target_path=str(target),
@@ -703,7 +699,7 @@ class HistoryStore:
             raise HistorySaveError(
                 record_id=record_id, record_saved=False, errors=errors
             ) from error
-        if errors:
+        if any(not issue.recovered for issue in errors):
             raise HistorySaveError(
                 record_id=record_id, record_saved=True, errors=errors
             )
@@ -796,7 +792,7 @@ class HistoryStore:
                 reason = None
                 if detail.log_path is not None:
                     try:
-                        content = read_file(self.root / detail.log_path)
+                        content = _utils_io.read_file(self.root / detail.log_path)
                         if isinstance(content, str):
                             detail.log_content = content
                     except (OSError, UnicodeError) as error:
@@ -966,8 +962,34 @@ class HistoryStore:
 
         return await self._run(read)
 
+    async def get_latest_script_results(
+        self, *, script_names: Sequence[str]
+    ) -> dict[str, tuple[datetime, HistoryStatus]]:
+        """按历史库已有的托管名称索引读取最近结果，不读取正文或附件。"""
+        names = tuple(dict.fromkeys(script_names))
+        if not names:
+            return {}
+
+        def read(cancel: threading.Event) -> dict[str, tuple[datetime, HistoryStatus]]:
+            result: dict[str, tuple[datetime, HistoryStatus]] = {}
+            with closing(self._connect(cancel)) as connection:
+                for name in names:
+                    rows = self._select(
+                        connection,
+                        HistoryRecordQuery(script_name=name, limit=1),
+                        columns=("time", "status"),
+                    )
+                    if rows:
+                        result[name] = (
+                            datetime.fromisoformat(cast(str, rows[0]["time"])),
+                            cast(HistoryStatus, rows[0]["status"]),
+                        )
+            return result
+
+        return await self._run(read)
+
     async def get_overview(self, *, day: date) -> dict[str, HistoryUserOverview]:
-        """汇总指定日期各用户的执行次数、失败记录和最近时间。"""
+        """汇总指定日期各账号的执行次数、失败记录和最近时间。"""
 
         if not self._initialized:
             raise HistoryStorageError("历史服务尚未初始化")
@@ -1294,4 +1316,6 @@ class HistoryStore:
         return await self._run(export)
 
 
-history_store = HistoryStore()
+History = HistoryStore()
+
+__all__ = ["History"]

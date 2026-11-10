@@ -30,9 +30,8 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from app.utils import ProcessManager, decode_bytes, get_logger
-from app.utils.io import atomic_write, migrate_legacy_dir
-from app.utils.platform import is_admin
+from app.utils import ProcessManager, decode_bytes, get_logger, is_admin
+from app.utils import io as _utils_io
 
 from .log_detect import (
     HSR_ECHO_OF_WAR_WEEKLY_REWARD_LIMIT,
@@ -232,7 +231,7 @@ def write_sra_temp_config(
     """写出 SRA 运行 JSON，避免 SRA CLI 按 ANSI 读取时编码炸裂。"""
 
     target_path = _sra_temp_path(script_uid, user_uid, module_key)
-    atomic_write(
+    _utils_io.atomic_write(
         target_path,
         json.dumps(config, ensure_ascii=True, indent=4).encode("utf-8"),
     )
@@ -326,7 +325,7 @@ def build_sra_module_config(
 ) -> dict:
     """构造只启用一个目标模块的 SRA TasksConfig。
 
-    副本与托管覆盖读 ``plan``（该用户生效的任务计划，缺省即 ``user_config``），
+    副本与托管覆盖读 ``plan``（该账号生效的任务计划，缺省即 ``user_config``），
     货币战争的开拓者名称读 ``user_config``。
     """
 
@@ -446,7 +445,7 @@ def build_sra_module_config(
 
 
 def get_sra_app_data_dir() -> Path:
-    """定位 SRA 与前端共用的用户配置目录。"""
+    """定位 SRA 与前端共用的账号配置目录。"""
 
     appdata = os.environ.get("APPDATA")
     if appdata:
@@ -592,7 +591,7 @@ def disable_sra_windows_notifications() -> Path:
         return settings_path
 
     notification[SRA_SETTINGS_SYSTEM_NOTIFY_KEY] = False
-    atomic_write(
+    _utils_io.atomic_write(
         settings_path,
         json.dumps(settings, ensure_ascii=True, indent=2).encode("utf-8"),
     )
@@ -883,7 +882,9 @@ def _sra_temp_path(script_uid: str, user_uid: str, module_key: str) -> Path:
 
     app_root = Config.config_path.parent
     sra_config_dir = app_root / "data" / "hsr" / "sra-config"
-    migrate_legacy_dir(app_root / "runtime" / "hsr" / "sra-config", sra_config_dir)
+    _utils_io.migrate_legacy_dir(
+        app_root / "runtime" / "hsr" / "sra-config", sra_config_dir
+    )
     return sra_config_dir / script_uid / user_uid / f"{module_key}.json"
 
 
@@ -979,7 +980,7 @@ def _build_sra_trailblaze_tasklist(
     user_config,
     eow_enabled: bool = False,
 ) -> list[dict]:
-    """按 HSR 用户配置构造 SRA trailblazePower.tasklist。"""
+    """按 HSR 账号配置构造 SRA trailblazePower.tasklist。"""
 
     tasklist: list[dict] = []
     main_item: dict | None = None
@@ -1039,8 +1040,8 @@ def build_sra_echo_of_war_config(
     单独跑一次手动副本，不依赖培养目标内容与 SRA 版本。
 
     Args:
-        script_config: HSR 脚本配置，用于沿用用户的原生体力选项。
-        user_config: HSR 用户配置，提供历战余响关卡。
+        script_config: HSR 托管配置，用于沿用用户的原生体力选项。
+        user_config: HSR 账号配置，提供历战余响关卡。
         name: 写入 SRA 临时配置的配置名。
 
     Returns:

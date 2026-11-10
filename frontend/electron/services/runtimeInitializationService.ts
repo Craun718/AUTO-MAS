@@ -1,13 +1,12 @@
 /**
  * Runtime 初始化链路
  *
- * 灰度开关打开后，首次初始化的「装 Python → 装 pip → 装 Git → clone 仓库 → pip 装依赖」
+ * Runtime 首次初始化的「装 Python → 装 pip → 装 Git → clone 仓库 → pip 装依赖」
  * 五步链换成一次 `auto-mas-runtime.exe bootstrap --version <目标版本>`：Runtime 内部按
  * uv → 仓库 → Python → 依赖的顺序完成全部准备工作，Electron 只负责把它的 stage 映射回
  * 现有初始化界面的 7 段模型，再另行启动后端（`backend supervise` 由 backendService 负责）。
  *
- * 本模块只做映射与编排，不改动旧链路的任何一行；旧链路仍由 initializationService 直接调用
- * environmentService / repositoryService / dependencyService。
+ * 本模块负责 Runtime 命令映射与初始化、重试和诊断编排；后端生命周期由 backendService 管理。
  */
 
 import { join } from 'node:path'
@@ -16,7 +15,6 @@ import { app } from 'electron'
 
 import { getLogger } from './logger'
 import { observeInitializationStage } from './initializationAnalytics'
-import { MirrorConfig, MirrorService } from './mirrorService'
 import {
   RUNTIME_BINARY_ALIGN_ERROR,
   RUNTIME_BINARY_CANCELLED,
@@ -34,12 +32,11 @@ import {
   RUNTIME_CLIENT_ERROR_DEFINITIONS,
   RUNTIME_EXECUTABLE_NAME,
   RuntimeClient,
-  RuntimeMirrorSelection,
   RuntimeRemediation,
   RuntimeRunControl,
   RuntimeRunResult,
   RuntimeStage,
-  RuntimeSupervisedLaunchConfig,
+  RuntimeLaunchConfig,
   createRuntimeClient,
   formatStartupLogs,
   isRuntimeClientError,
@@ -61,7 +58,7 @@ export type InitializationStage =
   | 'complete'
 
 /**
- * 段状态。旧链路只发进度百分比，新链路额外给出机器可读的段状态，
+ * 段状态。Runtime 同时给出进度百分比和机器可读的段状态，
  * 界面（W9d）据此判断段的开始与结束，不解析中文文案。
  */
 export type InitializationStageStatus = 'started' | 'running' | 'completed' | 'failed'
@@ -121,110 +118,6 @@ export function mapRuntimeStage(stage: RuntimeStage): InitializationRunStage {
   return mapRuntimeStageToInitializationStage(stage) ?? FALLBACK_INITIALIZATION_STAGE
 }
 
-// ==================== 镜像源映射 ====================
-
-/**
- * 旧链路镜像键到 Runtime `--mirror <类型>=<键>` 的显式映射。
- *
- * 两套键名不是一套东西，逐项对照 Runtime 的 `internal/mirror/defaults.go` 后只有下面
- * 几项语义对得上，映射不到的一律不传 `--mirror`，交给 Runtime 自己按内置目录轮换：
- * - 旧 `python` 类是 python.org 的分发源，Runtime 的 `python` 类只有 GitHub 上的
- *   python-build-standalone，只有「官方」这一项对得上；
- * - 旧 `repo` 类的 gitee / gh-proxy 各变体 / ghfast 在 Runtime 的 `git` 类里没有对应源；
- * - 旧 `git` 类是「去哪下 git.exe」，Runtime 内置 Go Git 不再安装 Git，没有对应物；
- * - 旧 `pip_mirror` 类对应 Runtime 的 `package-index`。T13.4 之前 Runtime 在
- *   `bootstrap` / `dependencies *` / `repair` 上显式指定 `--mirror package-index=<键>`
- *   一律返回 INVALID_ARGUMENT；T13.4 起改为允许显式指定（改写的是锁文件里的索引副本，
- *   不覆盖 `uv.lock` 冻结的 registry URL），依赖段因此也能换镜像了——但只映射键名字面
- *   相同的三项（aliyun / tsinghua / ustc）。旧 `official` 对应 Runtime 的 `pypi`，键名
- *   对不上，不假定两边是同一个源，仍然不映射。
- */
-const MIRROR_KEY_MAP: Readonly<
-  Partial<Record<InitializationRunStage, Readonly<Record<string, RuntimeMirrorSelection>>>>
-> = {
-  python: {
-    official: { kind: 'python', key: 'github' },
-  },
-  repository: {
-    cnb: { kind: 'git', key: 'cnb' },
-    github: { kind: 'git', key: 'github' },
-  },
-  dependency: {
-    aliyun: { kind: 'package-index', key: 'aliyun' },
-    tsinghua: { kind: 'package-index', key: 'tsinghua' },
-    ustc: { kind: 'package-index', key: 'ustc' },
-  },
-}
-
-/** 可供解析旧镜像选中值的最小依赖形状；`MirrorService` 结构上天然满足它。 */
-export type MirrorLookup = Pick<MirrorService, 'getMirrors'>
-
-/**
- * `MIRROR_KEY_MAP` 的段与旧链路镜像类型（`mirrorService.ts` 的 `MirrorConfig` 键）的对应。
- *
- * 只列 `RUNTIME_BOOTSTRAP_STAGE_ORDER` 里真正会传镜像选择的三段；`mirror` / `pip` / `git`
- * 在新链路没有对应物，`retryStage` 里直接短路，走不到这张表。
- */
-const LEGACY_MIRROR_TYPE_BY_STAGE: Readonly<
-  Partial<Record<InitializationRunStage, keyof MirrorConfig>>
-> = {
-  python: 'python',
-  repository: 'repo',
-  dependency: 'pip_mirror',
-}
-
-/**
- * 把界面选中的旧镜像标识解析成 `MirrorSource.key`。
- *
- * 旧链路的 `MirrorRotationService.execute(..., preferredMirrorName)` 按 `mirror.name`
- * 匹配，渲染进程存的选中值也是 `name`（`Initialization/index.vue` 的 `convertMirror`
- * 甚至把展示层的 `key` 字段本身都填成了 `name`）；但 `MIRROR_KEY_MAP` 是按
- * `MirrorSource.key` 建的表。两种取值都可能传进来，按 key 或 name 任一命中即可。
- */
-function resolveMirrorSourceKey(
-  mirrorService: MirrorLookup,
-  stage: InitializationRunStage,
-  selected: string
-): string | null {
-  const legacyType = LEGACY_MIRROR_TYPE_BY_STAGE[stage]
-  if (!legacyType) return null
-  const source = mirrorService
-    .getMirrors(legacyType)
-    .find(m => m.key === selected || m.name === selected)
-  return source?.key ?? null
-}
-
-/**
- * 把界面上选中的旧镜像标识（`MirrorSource.key` 或 `name`）转成 Runtime 的镜像选择；
- * 解析不到旧镜像源、或解析到了但映射表没有对应项时都返回 null。
- */
-export function mapMirrorSelection(
-  mirrorService: MirrorLookup,
-  stage: InitializationRunStage,
-  selected: string | undefined
-): RuntimeMirrorSelection | null {
-  const trimmed = selected?.trim()
-  if (!trimmed) return null
-  const key = resolveMirrorSourceKey(mirrorService, stage, trimmed)
-  if (!key) return null
-  return MIRROR_KEY_MAP[stage]?.[key] ?? null
-}
-
-/**
- * 各段在 Runtime 链路下映射得到的旧镜像键，供界面过滤「换镜像重试」的候选列表。
- *
- * 界面不该把 Runtime 根本收不下的镜像源摆出来（选了也只会被忽略），也不该自己抄一份
- * 键名，所以这里把上面那张映射表的键原样导出，映射表是唯一真相源。列表为空的段
- * （`dependency` 等）在 Runtime 模式下不展示镜像选择。
- */
-export function listRuntimeMappableMirrorKeys(): Record<InitializationRunStage, string[]> {
-  const result = {} as Record<InitializationRunStage, string[]>
-  for (const stage of Object.keys(INITIALIZATION_STAGE_INDEX) as InitializationRunStage[]) {
-    result[stage] = Object.keys(MIRROR_KEY_MAP[stage] ?? {})
-  }
-  return result
-}
-
 // ==================== 目标版本 ====================
 
 /**
@@ -246,6 +139,11 @@ export function resolveRuntimeTargetVersion(): string {
 // ==================== 进度桥接 ====================
 
 export interface BootstrapProgressUpdate {
+  /** Electron 更新器提供的目标版本与当前下载尝试；旧事件可缺省。 */
+  targetVersion?: string
+  sourceName?: string
+  sourceIndex?: number
+  sourceCount?: number
   stage: InitializationRunStage
   status: InitializationStageStatus
   progress: number
@@ -260,7 +158,7 @@ export interface BootstrapProgressUpdate {
    * （接管段、段收口、失败）没有这个字段。
    */
   runtimeStage?: string
-  /** 产生本条更新的 `progress.status` 原文；state 事件与桥接合成的更新没有。 */
+  /** 产生本条更新的 progress / state status 原文；桥接合成的更新没有。 */
   runtimeStatus?: string
   /** 当前条目：正在下载的文件名，或测速时的源 key。 */
   item?: string
@@ -276,6 +174,11 @@ export interface BootstrapProgressUpdate {
 
 /** `observe` 的第四个参数：progress 事件上除 stage / message / percent 之外的可选字段。 */
 interface BootstrapProgressDetail {
+  /** Electron 更新器提供的目标版本与当前下载尝试；旧事件可缺省。 */
+  targetVersion?: string
+  sourceName?: string
+  sourceIndex?: number
+  sourceCount?: number
   status?: string
   current?: number
   total?: number
@@ -386,6 +289,10 @@ export class BootstrapProgressBridge {
         ? undefined
         : resolveProgressPercent(rawPercent, detail)
     const extra: Partial<BootstrapProgressUpdate> = {
+      targetVersion: detail.targetVersion,
+      sourceName: detail.sourceName,
+      sourceIndex: detail.sourceIndex,
+      sourceCount: detail.sourceCount,
       runtimeStage: stage,
       runtimeStatus: detail.status,
       item: detail.item,
@@ -491,17 +398,19 @@ function clampRunningPercent(percent: number): number {
 
 // ==================== 结果 ====================
 
-/** Runtime 链路的失败细节，与旧链路的失败形状叠加，界面（W9d）按需消费。 */
+/** Runtime 的结构化失败详情，供初始化界面按需展示。 */
 export interface RuntimeStageOutcome {
   success: boolean
+  /** 仅当前 Runtime 对齐结果实际确认支持时存在。 */
+  bootstrapEnvironmentReuse?: true
   error?: string
   /** 第 0 步的全部线上来源均因网络失败。 */
   networkUnavailable?: true
-  /** Runtime 的结构化结果码；旧链路不产生。 */
+  /** Runtime 的结构化结果码。 */
   code?: string
   retryable?: boolean
   remediation?: RuntimeRemediation[]
-  /** `[stdout]…\n\n[stderr]…` 整块文本，与旧链路失败界面的展示格式一致。 */
+  /** `[stdout]…\n\n[stderr]…` 整块文本，与初始化失败界面的展示格式一致。 */
   logs?: string
   /**
    * Runtime 按命令与日期轮转的日志文件路径（`result.details.logPath`），供界面
@@ -510,6 +419,8 @@ export interface RuntimeStageOutcome {
   logPath?: string
   /** 映射后的失败段名。 */
   failedStage?: InitializationRunStage
+  /** 仅用于区分第 0 步与界面上的 Python 失败段。 */
+  failureOrigin?: 'runtime_binary'
 }
 
 /** 第 0 步被取消时的结局：与 Runtime 自己的取消同码，调用方按「源码一动没动」处置。 */
@@ -635,9 +546,7 @@ type RuntimeClientFactory = (options: CreateRuntimeClientOptions) => RuntimeClie
 export type RuntimeRetryMode = 'auto' | 'sync' | 'rebuild'
 
 export interface RuntimeInitializationOptions {
-  launchConfig: RuntimeSupervisedLaunchConfig
-  /** 解析镜像选择要用到的旧 `MirrorService`；复用调用方已有的实例，这里不再新建。 */
-  mirrorService: MirrorLookup
+  launchConfig: RuntimeLaunchConfig
   createClient?: RuntimeClientFactory
   /**
    * 本实例的目标版本，省略时用应用自身版本。
@@ -662,8 +571,9 @@ const defaultClientFactory: RuntimeClientFactory = options => createRuntimeClien
  * RuntimeClient 里，后端启动仍由 backendService 负责（W9c）。
  */
 export class RuntimeInitializationService {
+  private readonly clients = new Set<RuntimeClient>()
+  private shuttingDown = false
   private readonly createClient: RuntimeClientFactory
-  private readonly mirrorService: MirrorLookup
   /** 各段上一次失败给出的 remediation，决定单步重试用普通重试还是重建环境。 */
   private readonly lastRemediation = new Map<InitializationRunStage, RuntimeRemediation[]>()
   /** 在途命令的控制入口，用于下发 stdin `cancel`；没有命令在跑时为 null。 */
@@ -680,11 +590,10 @@ export class RuntimeInitializationService {
 
   constructor(private readonly options: RuntimeInitializationOptions) {
     this.createClient = options.createClient ?? defaultClientFactory
-    this.mirrorService = options.mirrorService
     this.alignRuntimeBinary = options.alignRuntimeBinary ?? alignRuntimeBinaryWithLatest
   }
 
-  get launchConfig(): RuntimeSupervisedLaunchConfig {
+  get launchConfig(): RuntimeLaunchConfig {
     return this.options.launchConfig
   }
 
@@ -790,19 +699,25 @@ export class RuntimeInitializationService {
     return false
   }
 
+  /** 关闭整个编排器，等待它拥有的命令退出，不丢弃仍在运行的进程。 */
+  async shutdown(timeoutMs?: number): Promise<void> {
+    this.shuttingDown = true
+    this.cancelRequested = true
+    await Promise.all([...this.clients].map(client => client.stop(timeoutMs)))
+  }
+
   /**
    * 跑一次 `bootstrap --version <目标版本>`，把阶段映射进 `onProgress`。
    *
    * bootstrap 只做准备工作，不启动后端；成功后由调用方另行启动 `backend supervise`。
    */
   async bootstrap(
-    onProgress: (update: BootstrapProgressUpdate) => void,
-    mirror?: RuntimeMirrorSelection | null
+    onProgress: (update: BootstrapProgressUpdate) => void
   ): Promise<RuntimeStageOutcome> {
     if (this.isBusy) return { success: false, error: '运行环境操作尚未结束，请稍后再试。' }
     this.operating = true
     try {
-      return await this.runBootstrap(onProgress, mirror)
+      return await this.runBootstrap(onProgress, { allowEnvironmentReuse: true })
     } finally {
       this.operating = false
     }
@@ -810,8 +725,9 @@ export class RuntimeInitializationService {
 
   private async runBootstrap(
     onProgress: (update: BootstrapProgressUpdate) => void,
-    mirror?: RuntimeMirrorSelection | null
+    options: { allowEnvironmentReuse: boolean }
   ): Promise<RuntimeStageOutcome> {
+    if (this.shuttingDown) return cancelledOutcome()
     const version = this.targetVersion
     const bridge = new BootstrapProgressBridge(onProgress)
     bridge.takeOver()
@@ -828,17 +744,24 @@ export class RuntimeInitializationService {
       !this.cancelRequested
     if (!aligned.success && !reuseEnvironment) {
       bridge.fail('python', aligned.error ?? '解析并下载最新 Runtime 失败')
-      return aligned
+      return { ...aligned, failureOrigin: 'runtime_binary' }
     }
 
     const command = ['bootstrap', '--version', version]
+    if (
+      options.allowEnvironmentReuse &&
+      aligned.success &&
+      aligned.bootstrapEnvironmentReuse === true
+    ) {
+      command.push('--reuse-ready-environment')
+    }
     if (reuseEnvironment) {
       logger.warn('网络不可用，跳过 Runtime 更新检查，尝试复用本地运行环境启动')
       bridge.observe(RUNTIME_BINARY_CHECK_STAGE, '网络不可用，跳过更新检查，正在检查本地运行环境')
       // Runtime 仍检查仓库版本、环境状态与 venv 完整性；环境未就绪时不会伪装成成功。
       command.push('--if-needed')
     }
-    const outcome = await this.execute(command, mirror, bridge)
+    const outcome = await this.execute(command, bridge)
     if (outcome.success) {
       bridge.finish('运行环境准备完成')
     } else {
@@ -853,9 +776,8 @@ export class RuntimeInitializationService {
   /**
    * 单步重试。
    *
-   * - 用户选了镜像源：普通重试走整条 `bootstrap`，显式重建仍走重建命令并携带镜像
-   *   （映射不到就不传 `--mirror`，用 Runtime 自己的默认轮换）；
-   * - 没选镜像源：走该段对应的下层命令，处置强度按 `mode` 决定。
+   * 运行环境普通重试走完整 bootstrap，覆盖 uv 与受管 Python；其他段保留单步恢复。
+   * 镜像测速与失败换源由 Runtime 自动完成，重建仍由 `mode` 明确决定。
    *
    * `mirror` / `pip` / `git` 三段在新链路没有对应物，直接按成功返回。
    *
@@ -867,13 +789,12 @@ export class RuntimeInitializationService {
   async retryStage(
     stage: InitializationRunStage,
     onProgress: (update: BootstrapProgressUpdate) => void,
-    mirrorKey?: string,
     mode: RuntimeRetryMode = 'auto'
   ): Promise<RuntimeStageOutcome> {
     if (this.isBusy) return { success: false, error: '运行环境操作尚未结束，请稍后再试。' }
     this.operating = true
     try {
-      return await this.runRetryStage(stage, onProgress, mirrorKey, mode)
+      return await this.runRetryStage(stage, onProgress, mode)
     } finally {
       this.operating = false
     }
@@ -882,7 +803,6 @@ export class RuntimeInitializationService {
   private async runRetryStage(
     stage: InitializationRunStage,
     onProgress: (update: BootstrapProgressUpdate) => void,
-    mirrorKey?: string,
     mode: RuntimeRetryMode = 'auto'
   ): Promise<RuntimeStageOutcome> {
     if (stage === 'mirror' || stage === 'pip' || stage === 'git') {
@@ -896,20 +816,9 @@ export class RuntimeInitializationService {
       return { success: true }
     }
 
-    const mirror = mirrorKey?.trim()
-      ? mapMirrorSelection(this.mirrorService, stage, mirrorKey)
-      : null
-    if (mirrorKey?.trim() && mode !== 'rebuild') {
-      if (!mirror) {
-        logger.info(`镜像源 ${mirrorKey} 在 Runtime 目录里没有对应源，按默认轮换重跑 bootstrap`)
-      }
-      return this.runBootstrap(onProgress, mirror)
-    }
-
     const command = this.resolveRetryCommand(stage, mode)
-    if (!command) {
-      logger.warn(`未知的重试段 ${stage}，按整条 bootstrap 重跑`)
-      return this.runBootstrap(onProgress)
+    if (!command || command[0] === 'bootstrap') {
+      return this.runBootstrap(onProgress, { allowEnvironmentReuse: false })
     }
 
     const bridge = new BootstrapProgressBridge(onProgress)
@@ -920,10 +829,10 @@ export class RuntimeInitializationService {
       const aligned = await this.alignRuntime(bridge)
       if (!aligned.success) {
         bridge.fail('python', aligned.error ?? '解析并下载最新 Runtime 失败')
-        return aligned
+        return { ...aligned, failureOrigin: 'runtime_binary' }
       }
     }
-    let outcome = await this.execute(command, mirror, bridge)
+    let outcome = await this.execute(command, bridge)
     if (
       !outcome.success &&
       this.options.launchConfig.mode === 'managed' &&
@@ -938,7 +847,7 @@ export class RuntimeInitializationService {
     ) {
       logger.info('锁文件检查失败，自动恢复受管程序文件并重新准备环境')
       // bootstrap 自身不回到 retryStage，因此每次局部重试最多自动恢复一次。
-      return this.runBootstrap(onProgress)
+      return this.runBootstrap(onProgress, { allowEnvironmentReuse: false })
     }
     if (
       !outcome.success &&
@@ -946,7 +855,7 @@ export class RuntimeInitializationService {
       outcome.code === 'PYTHON_VERSION_MISMATCH' &&
       !this.cancelRequested
     ) {
-      outcome = await this.repairMissingPython(mirror, bridge)
+      outcome = await this.repairMissingPython(bridge)
     }
     if (outcome.success) {
       onProgress({ stage, status: 'completed', progress: 100, message: '完成' })
@@ -959,34 +868,26 @@ export class RuntimeInitializationService {
   /**
    * 依赖段报受管 Python 缺失或不符时，先 `environment repair` 装好受管 Python，再 `dependencies sync`。
    *
-   * 受管 Python 只有 `bootstrap`、`repair` 与 `environment repair` 会装，`dependencies sync` /
-   * `rebuild` 只复核。bootstrap 在装 Python 之前失败（例如测速全挂被取消）后，单步重试链是
-   * `environment ensure` → `workspace sync` → `dependencies sync`，没有一步会装 Python，
-   * 依赖段就会一直报 `PYTHON_VERSION_MISMATCH`，「重建环境」换成 `dependencies rebuild`
-   * 也照样失败。
+   * 受管 Python 可能在准备后被移除，`dependencies sync` / `rebuild` 只复核而不安装它。
+   * 单步依赖恢复仍需先补齐解释器，不能把重复的版本不符留给用户反复重试。
    *
    * 不用顶层 `repair`：Runtime v0.1.10 里它的重建 venv 一步与 `dependencies rebuild` 共用同一个
    * 删除器，必然报 `ENVIRONMENT_REBUILD_FAILED`。`environment repair` 只重验 uv、重装受管
    * Python，不碰 venv；随后的 `dependencies sync` 由 uv 按新解释器建好 venv 并同步锁定依赖。
    * 两条命令都要求仓库完好，走到依赖段时仓库段已经过了，前提成立。
    */
-  private async repairMissingPython(
-    mirror: RuntimeMirrorSelection | null | undefined,
-    bridge: BootstrapProgressBridge
-  ): Promise<RuntimeStageOutcome> {
+  private async repairMissingPython(bridge: BootstrapProgressBridge): Promise<RuntimeStageOutcome> {
     logger.info('受管 Python 缺失或版本不符，先 environment repair 安装受管 Python，再同步依赖')
-    const repaired = await this.execute(['environment', 'repair'], null, bridge)
+    const repaired = await this.execute(['environment', 'repair'], bridge)
     if (!repaired.success) return repaired
     if (this.cancelRequested) return cancelledOutcome()
-    return this.execute(['dependencies', 'sync'], mirror, bridge)
+    return this.execute(['dependencies', 'sync'], bridge)
   }
 
   /**
    * 单步重试用的下层命令。
    *
-   * `python` 段的下层命令是 `environment ensure`，它只准备并校验固定版本 uv；本段还覆盖
-   * 由 bootstrap 内部完成的 `uv python install`，所以要重建环境时直接用整体 `repair`，
-   * 而不是只重跑 uv 那半截。
+   * `python` 段覆盖 uv 与受管 Python，普通重试必须完整准备；重建时走整体 repair。
    *
    * `sync` / `rebuild` 由调用方显式给出时以它为准（界面上「重试」与「重建环境」是两个
    * 按钮）；`auto` 沿用上一次失败的 remediation。更新流程要拿本次会话实际会跑的命令给
@@ -1003,7 +904,7 @@ export class RuntimeInitializationService {
 
     switch (stage) {
       case 'python':
-        return needsRebuild ? ['repair'] : ['environment', 'ensure']
+        return needsRebuild ? ['repair'] : ['bootstrap', '--version', this.targetVersion]
       case 'repository':
         return ['workspace', 'sync', '--version', this.targetVersion]
       case 'dependency':
@@ -1019,16 +920,18 @@ export class RuntimeInitializationService {
    * 返回 undefined 表示 doctor 自己没跑成，调用方按「查不出来」处理。
    */
   async doctor(): Promise<RuntimeDoctorCheck[] | undefined> {
+    if (this.shuttingDown) return undefined
     const runtimePath = this.options.launchConfig.runtimePath
     if (!runtimePath) return undefined
 
+    let client: RuntimeClient | undefined
     try {
-      const client = this.createClient({
+      client = this.createClient({
         runtimePath,
         appRoot: this.options.launchConfig.appRoot,
         dataRoot: this.options.launchConfig.dataRoot,
-        launchMode: this.options.launchConfig.mode,
       })
+      this.clients.add(client)
       const outcome = await client.run(['doctor'])
       if (!outcome.success) {
         logger.warn(`Runtime doctor 报告失败: ${outcome.code} ${outcome.result.message}`)
@@ -1040,6 +943,8 @@ export class RuntimeInitializationService {
         `Runtime doctor 调用失败: ${error instanceof Error ? error.message : String(error)}`
       )
       return undefined
+    } finally {
+      if (client && !client.hasActiveSessions) this.clients.delete(client)
     }
   }
 
@@ -1090,7 +995,7 @@ export class RuntimeInitializationService {
         channel,
         runtimePath,
         appRoot,
-        isCancelled: () => this.cancelRequested,
+        isCancelled: () => this.cancelRequested || this.shuttingDown,
         onProgress: progress => {
           const downloading = progress.item !== undefined
           bridge.observe(
@@ -1098,9 +1003,13 @@ export class RuntimeInitializationService {
             progress.message,
             undefined,
             {
-              status: 'running',
+              status: progress.phase === 'complete' ? 'succeeded' : 'running',
               item: progress.item,
               source: progress.source,
+              targetVersion: progress.targetVersion,
+              sourceName: progress.sourceName,
+              sourceIndex: progress.sourceIndex,
+              sourceCount: progress.sourceCount,
               bytesPerSecond: progress.bytesPerSecond,
               current: progress.current,
               total: progress.total,
@@ -1128,11 +1037,17 @@ export class RuntimeInitializationService {
         this.options.launchConfig.runtimePath = runtimePath
         logger.info(`Runtime 已更新到线上最新 ${result.target?.version}`)
         bridge.observe(RUNTIME_BINARY_CHECK_STAGE, `Runtime 已更新到 ${result.target?.version}`)
-        return { success: true }
+        return {
+          success: true,
+          ...(result.bootstrapEnvironmentReuse ? { bootstrapEnvironmentReuse: true } : {}),
+        }
       case 'current':
         this.options.launchConfig.runtimePath = runtimePath
         logger.info(`Runtime 已是线上最新 ${result.target?.version}`)
-        return { success: true }
+        return {
+          success: true,
+          ...(result.bootstrapEnvironmentReuse ? { bootstrapEnvironmentReuse: true } : {}),
+        }
       case 'skipped':
         return { success: true }
       case 'cancelled':
@@ -1155,7 +1070,6 @@ export class RuntimeInitializationService {
   /** 跑一条 Runtime 命令，把事件桥接进进度，把失败转成现有失败形状。 */
   private async execute(
     command: string[],
-    mirror: RuntimeMirrorSelection | null | undefined,
     bridge: BootstrapProgressBridge
   ): Promise<RuntimeStageOutcome> {
     const stage =
@@ -1169,18 +1083,17 @@ export class RuntimeInitializationService {
               ? 'python'
               : 'unknown'
     return observeInitializationStage(stage, this.options.launchConfig.mode, () =>
-      this.executeCommand(command, mirror, bridge)
+      this.executeCommand(command, bridge)
     )
   }
 
   private async executeCommand(
     command: string[],
-    mirror: RuntimeMirrorSelection | null | undefined,
     bridge: BootstrapProgressBridge
   ): Promise<RuntimeStageOutcome> {
     const runtimePath = this.options.launchConfig.runtimePath
     if (!runtimePath) {
-      // 灰度期一次生命周期只走一条链路，找不到可执行文件时直接失败展示，不回退旧链路。
+      // 找不到可执行文件时直接失败展示，不启动安装根目录残留的旧后端。
       const definition = RUNTIME_CLIENT_ERROR_DEFINITIONS.RUNTIME_NOT_FOUND
       const message = `找不到 Runtime 可执行文件，无法以 ${this.options.launchConfig.mode} 模式初始化`
       logger.error(message)
@@ -1202,14 +1115,12 @@ export class RuntimeInitializationService {
       runtimePath,
       appRoot: this.options.launchConfig.appRoot,
       dataRoot: this.options.launchConfig.dataRoot,
-      launchMode: this.options.launchConfig.mode,
-      mirrors: mirror ? [mirror] : undefined,
     })
 
-    logger.info(
-      `执行 Runtime 命令: ${command.join(' ')}${mirror ? `（镜像 ${mirror.kind}=${mirror.key}）` : ''}`
-    )
+    logger.info(`执行 Runtime 命令: ${command.join(' ')}`)
 
+    if (this.shuttingDown) return cancelledOutcome()
+    this.clients.add(client)
     let outcome: RuntimeRunResult
     try {
       outcome = await client.run(command, {
@@ -1226,7 +1137,8 @@ export class RuntimeInitializationService {
             source: event.source,
             bytesPerSecond: event.bytesPerSecond,
           }),
-        onState: event => bridge.observe(event.stage, event.message),
+        onState: event =>
+          bridge.observe(event.stage, event.message, undefined, { status: event.status }),
         onLog: event => {
           if (event.stream === 'stderr') {
             stderrLines.push(event.message)
@@ -1258,6 +1170,7 @@ export class RuntimeInitializationService {
       }
     } finally {
       this.activeControl = null
+      if (!client.hasActiveSessions) this.clients.delete(client)
     }
 
     if (outcome.success) {

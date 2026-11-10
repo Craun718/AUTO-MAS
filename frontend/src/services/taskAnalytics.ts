@@ -56,7 +56,14 @@ export function bootstrapTaskAnalytics(): void {
       const entry = scriptRuns.get(data.runId)
       scriptRuns.delete(data.runId)
       if (entry && entry.taskId === data.taskId)
-        entry.operation.finish({ ...entry.props, outcome: data.outcome })
+        entry.operation.finish({
+          ...entry.props,
+          outcome: data.outcome,
+          partial_failure:
+            data.partialFailure === 'yes' || data.partialFailure === 'no'
+              ? data.partialFailure
+              : 'unknown',
+        })
     })
   )
   disposeListener = onTaskRuntimeEvent(event => {
@@ -75,7 +82,7 @@ export function bootstrapTaskAnalytics(): void {
         mode: state.mode ?? 'unknown',
         script_type: types.size > 1 ? 'multi' : (types.values().next().value ?? 'unknown'),
       })
-      if (state.mode === 'ScriptConfig') {
+      if (state.mode === 'ScriptConfig' || state.mode === 'ScriptView') {
         const entry = observed.get(state.taskId)!
         const discard = beginAnalyticsOperation('native_config_action_finished')
         entry.discardSubscription = subscribe(

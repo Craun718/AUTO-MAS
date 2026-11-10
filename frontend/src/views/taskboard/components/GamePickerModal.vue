@@ -1,27 +1,27 @@
 <template>
   <a-modal
     :open="open"
-    :title="t('taskboard.editGames')"
+    :title="title || t('core.taskboard.editGames')"
     :width="'min(1000px, 92vw)'"
-    :ok-text="t('taskboard.save')"
-    :cancel-text="t('taskboard.cancel')"
+    :ok-text="t('core.taskboard.save')"
+    :cancel-text="t('core.taskboard.cancel')"
     @ok="onOk"
     @cancel="close"
   >
-    <p class="tb-edit-hint">{{ t('taskboard.editGamesHint') }}</p>
+    <p class="tb-edit-hint">{{ hint || t('core.taskboard.editGamesHint') }}</p>
     <div class="tb-edit-tools">
       <a-input-search
         v-model:value="keyword"
-        :placeholder="t('taskboard.searchGames')"
+        :placeholder="t('core.taskboard.searchGames')"
         allow-clear
         style="flex: 1"
       />
       <a-button size="small" @click="draft = options.map(option => option.key)">
-        {{ t('taskboard.selectAll') }}
+        {{ t('core.taskboard.selectAll') }}
       </a-button>
-      <a-button size="small" @click="draft = []">{{ t('taskboard.clear') }}</a-button>
+      <a-button size="small" @click="draft = []">{{ t('core.taskboard.clear') }}</a-button>
       <span class="tb-edit-count-total">
-        {{ t('taskboard.selectedCount', { p0: draft.length }) }}
+        {{ t('core.taskboard.selectedCount', { p0: draft.length }) }}
       </span>
     </div>
     <div class="tb-pick-grid">
@@ -48,11 +48,15 @@
           />
         </div>
         <div class="tb-pick-name" :title="option.name">{{ option.name }}</div>
-        <div class="tb-pick-cnt">
-          {{ t('taskboard.activeCount', { p0: option.activeCount }) }}
+        <div v-if="showCounts !== false" class="tb-pick-cnt">
+          {{ t('core.taskboard.activeCount', { p0: option.activeCount ?? 0 }) }}
         </div>
       </div>
-      <div v-if="!filteredOptions.length" class="tb-pick-empty">{{ t('taskboard.empty') }}</div>
+      <NoData
+        v-if="!filteredOptions.length"
+        class="tb-pick-empty"
+        :description="t('core.taskboard.empty')"
+      />
     </div>
   </a-modal>
 </template>
@@ -60,13 +64,17 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { matchesKeyword } from '@/utils/searchMatch'
 import type { TaskboardGameOption } from '@/types/taskboard'
 
 interface PickerOption extends TaskboardGameOption {
-  activeCount: number
+  activeCount?: number
 }
 
 const props = defineProps<{
+  title?: string
+  hint?: string
+  showCounts?: boolean
   open: boolean
   options: PickerOption[]
   selected: string[]
@@ -92,9 +100,9 @@ watch(
 )
 
 const filteredOptions = computed(() => {
-  const kw = keyword.value.trim().toLowerCase()
+  const kw = keyword.value.trim()
   if (!kw) return props.options
-  return props.options.filter(option => option.name.toLowerCase().includes(kw))
+  return props.options.filter(option => matchesKeyword(option.name, kw))
 })
 
 const toggle = (key: string) => {

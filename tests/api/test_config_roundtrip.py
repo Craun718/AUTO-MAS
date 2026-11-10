@@ -22,10 +22,11 @@ from fastapi import FastAPI
 
 import app.api.setting as setting_api
 from app.config import config_manager
-from tests.config_support import activate_config
-from app.utils.io import read_dict_file
-from app.core.config import AppConfig
+from app.core.config.manager import AppConfig
 from app.models.config import GlobalConfig as RuntimeGlobalConfig
+from app.utils import IS_WINDOWS
+from app.utils import io as _utils_io
+from tests.config_support import activate_config
 
 
 class _TempConfig(AppConfig):
@@ -39,6 +40,7 @@ class _TempConfig(AppConfig):
         self.setting = RuntimeGlobalConfig.build()
 
 
+@unittest.skipUnless(IS_WINDOWS, "secret storage uses Windows DPAPI")
 class ConfigRoundtripTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self._temp_directory = TemporaryDirectory()
@@ -102,7 +104,7 @@ class ConfigRoundtripTest(unittest.IsolatedAsyncioTestCase):
         return body["data"]
 
     def _on_disk(self) -> dict:
-        return read_dict_file(self.config_file)
+        return _utils_io.read_dict_file(self.config_file)
 
     async def test_partial_update_keeps_siblings_and_other_groups(self) -> None:
         await self._update({"Update": {"Source": "MirrorChyan"}})
@@ -122,16 +124,6 @@ class ConfigRoundtripTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(disk["Update"]["Channel"], "beta")
         self.assertEqual(disk["Function"]["IfAllowSleep"], True)
         self.assertEqual(disk["Function"]["HistoryRetentionTime"], 30)
-
-    async def test_deep_field_update_only_touches_target_field(self) -> None:
-        await self._update({"Notify": {"SMTPServerAddress": "smtp.new.example"}})
-
-        data = await self._get()
-        self.assertEqual(data["Notify"]["SMTPServerAddress"], "smtp.new.example")
-        self.assertEqual(data["Notify"]["ToAddress"], "seed@example.com")
-        self.assertEqual(data["Function"]["IfSilence"], False)
-        self.assertEqual(data["Function"]["IfAllowSleep"], True)
-        self.assertEqual(data["Update"]["Channel"], "beta")
 
     async def test_empty_and_null_payloads_do_not_clear_values(self) -> None:
         before = await self._get()

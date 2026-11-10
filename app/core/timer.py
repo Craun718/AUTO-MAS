@@ -20,30 +20,29 @@
 #   Contact: DLmaster_361@163.com
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import os
+import time as monotonic_time
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import date, datetime, time, timedelta, timezone
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
-from app.models.notification_community import community_notification_results
-from app.models.notification_ports import CommunityNotifier
-from app.services import Matomo
-from app.services.telemetry import record_daily_active
-from app.utils import get_logger
-from app.utils.constants import UTC4, UTC8
+from app.core import Community, Notify
+from app.models.notification.community import community_notification_results
+from app.models.task import TaskMode, TaskTriggerReason
+from app.services import telemetry as _service_telemetry
+from app.utils import UTC4, UTC8, get_logger, startup
+from app.utils import environment as _utils_environment
+from app.utils.common.process.scope import detached_process_context
 
-from .community_scheduler import (
+from .community.scheduling import (
     TASK_COMMUNITY_SOURCES,
     CommunityTriggerSource,
-    all_community_accounts_signed,
-    should_run_community_for_source,
 )
 from .config import Config
 from .game_calendar import CALENDAR_REFRESH_INTERVAL_SECONDS, GameCalendar
 from .task_manager import TaskManager
-
-if TYPE_CHECKING:
-    from app.core.notify import HostNotificationService
 
 logger = get_logger("主业务定时器")
 
@@ -88,10 +87,20 @@ def _timed_slots_in_window(
 
 
 class _MainTimer:
-    def __init__(self, *, community_notifier: CommunityNotifier | None = None):
-        self._community_notifier = community_notifier
-        self._drain_notifications: Callable[[float], Awaitable[bool]] | None = None
+    def __init__(self):
         self.started = False
+        self._wakeup_signature: tuple[Path, tuple[tuple[int, int, int], ...]] | None = (
+            None
+        )
+        self._wakeup_attempt: tuple[Path, tuple[tuple[int, int, int], ...]] | None = (
+            None
+        )
+        self._wakeup_retry_at = 0.0
+        self._wakeup_notice_sent = False
+        self._resume_wakeup: bool | None = None
+        self.startup_task: asyncio.Task[None] | None = None
+        self._startup_dispatched = False
+        self.wakeup_timer: asyncio.Task[None] | None = None
         self.second_timer: asyncio.Task[None] | None = None
         self.hour_timer: asyncio.Task[None] | None = None
         self.calendar_timer: asyncio.Task[None] | None = None
@@ -106,15 +115,128 @@ class _MainTimer:
         # 定时循环里各步骤最近一次的异常摘要，用于同一错误只记一次日志
         self._loop_errors: dict[str, str] = {}
 
-    def bind_notifications(self, notifications: "HostNotificationService") -> None:
-        self._community_notifier = notifications.community
-        self._drain_notifications = notifications.tasks.drain_notifications
+    def is_scheduled_wakeup(self) -> bool:
+        """明确的唤醒启动，或恢复时仍有前五分钟至补跑宽限内的有效定时。"""
+        if os.getenv("AUTO_MAS_SCHEDULED_WAKEUP") == "1":
+            return True
+        resumed_at = os.getenv("AUTO_MAS_SYSTEM_RESUME")
+        if not resumed_at:
+            return False
+        # 两个消费者共享启动时的判定，不能因初始化耗时、派发或重连而改变。
+        if self._resume_wakeup is not None:
+            return self._resume_wakeup
+        self._resume_wakeup = self.has_pending_wakeup_schedule(
+            datetime.fromisoformat(resumed_at).astimezone()
+        )
+        return self._resume_wakeup
 
-    @property
-    def community_notifier(self) -> CommunityNotifier:
-        if self._community_notifier is None:
-            raise RuntimeError("定时器的通知依赖尚未装配")
-        return self._community_notifier
+    def has_pending_wakeup_schedule(self, at: datetime) -> bool:
+        """是否有已进入提前唤醒或补跑窗口、且尚未派发的队列定时。"""
+        now_wall = at.replace(tzinfo=None)
+        return any(
+            planned.replace(second=0, microsecond=0) - timedelta(minutes=5)
+            <= now_wall
+            <= planned + timedelta(minutes=10)
+            for planned in self._pending_wakeup_slots(at)
+        )
+
+    def _pending_wakeup_slots(self, at: datetime) -> Iterator[datetime]:
+        """枚举补跑窗口及未来一周内尚未派发的有效定时。"""
+        if not Config.setting.Start.IfScheduledWakeUp:
+            return
+        now_wall = at.replace(tzinfo=None)
+        for queue in Config.QueueConfig.values():
+            if not queue.Info.TimeEnabled:
+                continue
+            last_run = queue.Data.LastTimedStart.replace(tzinfo=None)
+            for slot in queue.TimeSet.values():
+                if not slot.Info.Enabled:
+                    continue
+                for day_offset in range(-1, 8):
+                    day = now_wall.date() + timedelta(days=day_offset)
+                    planned = datetime.combine(day, slot.Info.Time.time())
+                    if planned > last_run and planned.strftime("%A") in slot.Info.Days:
+                        yield planned
+
+    async def sync_scheduled_wakeup(self, *, force: bool = False) -> None:
+        """把已提交的队列定时同步到系统；开发环境不改系统任务。"""
+        if _utils_environment.is_development_environment() or not startup.supported:
+            return
+        times: set[tuple[int, int, int]] = set()
+        weekdays = (
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday",
+        )
+        if Config.setting.Start.IfScheduledWakeUp:
+            for queue in Config.QueueConfig.values():
+                if not queue.Info.TimeEnabled:
+                    continue
+                for slot in queue.TimeSet.values():
+                    if not slot.Info.Enabled:
+                        continue
+                    for day in slot.Info.Days:
+                        planned = datetime(2000, 1, 3) + timedelta(
+                            days=weekdays.index(day),
+                            hours=slot.Info.Time.hour,
+                            minutes=slot.Info.Time.minute,
+                        )
+                        wake = planned - timedelta(minutes=5)
+                        times.add((wake.weekday(), wake.hour, wake.minute))
+        executable = Config.work_path / "AUTO-MAS.exe"
+        signature = (executable, tuple(sorted(times)))
+        if signature == self._wakeup_signature:
+            return
+        if (
+            not force
+            and signature == self._wakeup_attempt
+            and monotonic_time.monotonic() < self._wakeup_retry_at
+        ):
+            return
+        if signature != self._wakeup_attempt:
+            self._wakeup_notice_sent = False
+        report_failure = Config.setting.Start.IfScheduledWakeUp or bool(
+            self._wakeup_attempt and self._wakeup_attempt[1]
+        )
+        self._wakeup_attempt = signature
+        self._wakeup_retry_at = monotonic_time.monotonic() + 60
+        # 注册可能只完成一部分后被取消；此后不能再把旧缓存当作系统现状。
+        self._wakeup_signature = None
+        # 冷启动会重读磁盘；配置未落盘时不能先更新系统任务。
+        try:
+            await Config.flush()
+            if times and not executable.is_file():
+                raise FileNotFoundError(f"找不到定时唤醒启动程序：{executable}")
+            await startup.sync_wakeup(
+                executable=executable,
+                times=signature[1],
+                name_prefix="AUTO-MAS_Wakeup",
+                description="AUTO-MAS 定时前五分钟唤醒并启动",
+                arguments="--scheduled-wakeup",
+            )
+        except Exception as exc:
+            if not report_failure:
+                # 首次关闭状态仍尝试清理旧任务；系统服务不可用时安静地等待重试。
+                logger.debug(f"定时唤醒未启用，清理旧任务失败，稍后重试: {exc}")
+                return
+            if not self._wakeup_notice_sent:
+                from app.core import Notify
+
+                await Notify.push_system_notice(
+                    level="warning",
+                    title="定时唤醒同步失败",
+                    lines=["请检查日志和 Windows 任务计划程序，修正后将自动重试。"],
+                    title_key="core.setting.func.scheduledWakeupFailure",
+                    line_keys=["core.setting.func.scheduledWakeupFailureTip"],
+                )
+                self._wakeup_notice_sent = True
+            raise
+        self._wakeup_signature = signature
+        logger.info(f"定时唤醒已同步：{len(times)} 个每周触发时间")
 
     async def start(self):
         """启动定时器"""
@@ -123,7 +245,15 @@ class _MainTimer:
             logger.warning("主业务定时器仅能启动一次，无法重复启动")
             return
 
+        if not self._startup_dispatched:
+            self._startup_dispatched = True
+            self.startup_task = asyncio.create_task(
+                self._run_loop_step(
+                    "启动队列检查", partial(self.timed_start, startup=True)
+                )
+            )
         self.second_timer = asyncio.create_task(self.second_task())
+        self.wakeup_timer = asyncio.create_task(self.wakeup_task())
         self.hour_timer = asyncio.create_task(self.hour_task())
         self.calendar_timer = asyncio.create_task(self.calendar_task())
         self.started = True
@@ -142,7 +272,9 @@ class _MainTimer:
         tasks = [
             task
             for task in (
+                self.startup_task,
                 self.second_timer,
+                self.wakeup_timer,
                 self.hour_timer,
                 self.calendar_timer,
                 self.calendar_send_task,
@@ -156,6 +288,13 @@ class _MainTimer:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 logger.info("主业务定时器已关闭")
+            if self.started:
+                # 最后一次修改后立即退出时，也要把新计划或取消结果同步完。
+
+                async def final_wakeup_sync() -> None:
+                    await self.sync_scheduled_wakeup(force=True)
+
+                await self._run_loop_step("定时唤醒同步", final_wakeup_sync)
         finally:
             self.started = False
 
@@ -163,6 +302,8 @@ class _MainTimer:
         """每秒定期任务"""
         logger.info("每秒定期任务启动")
 
+        if self.startup_task is not None:
+            await self.startup_task
         while True:
             await self._run_loop_step("定时启动检查", self.timed_start)
             await self._run_loop_step(
@@ -170,32 +311,24 @@ class _MainTimer:
             )
             await asyncio.sleep(1)
 
+    async def wakeup_task(self) -> None:
+        """独立对账，不让系统任务注册阻塞原有定时启动检查。"""
+
+        while True:
+            await self._run_loop_step("定时唤醒同步", self.sync_scheduled_wakeup)
+            await asyncio.sleep(1)
+
     async def hour_task(self):
         """每小时定期任务"""
 
         logger.info("每小时定期任务启动")
-
-        async def upload_statistics() -> None:
-            if Config.setting.Data.LastStatisticsUpload.date() != datetime.now().date():
-                await Matomo.send_event(
-                    "App",
-                    "Version",
-                    Config.VERSION,
-                    1 if "beta" in Config.VERSION else 0,
-                )
-                await Config.setting.update(
-                    type(Config.setting).model_validate(
-                        {"Data": {"LastStatisticsUpload": datetime.now().astimezone()}}
-                    ),
-                    check_visibility=False,
-                )
 
         async def record_telemetry_active() -> None:
             # 按 UTC 日期去重：Sentry 按 UTC 自然日聚合，跨日最多晚一小时记上
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             if Config.setting.Data.LastTelemetryActive.strftime("%Y-%m-%d") == today:
                 return
-            if record_daily_active():
+            if _service_telemetry.record_daily_active():
                 await Config.setting.update(
                     type(Config.setting).model_validate(
                         {"Data": {"LastTelemetryActive": datetime.now(timezone.utc)}}
@@ -205,31 +338,32 @@ class _MainTimer:
 
         async def clean_expired_data() -> None:
             # 每天一轮：把过期的历史记录、诊断文件与 MFW 原生日志备份清掉。
-            # 清理本身幂等（只删超期的），守卫用内存日期即可，不必像统计上报那样
+            # 清理本身幂等（只删超期的），守卫用内存日期即可，不必像遥测日活那样
             # 为跨重启去重而落持久化配置；重启后首轮重跑一次无害。
             today = datetime.now().strftime("%Y-%m-%d")
             if self._last_cleanup_date == today:
                 return
             self._last_cleanup_date = today
-            from app.core.history import history_store
+            from app.core import History
 
             await self._run_loop_step(
                 "历史记录清理",
                 partial(
-                    history_store.prune,
+                    History.prune,
                     today=datetime.now(tz=UTC4).date(),
                     retention_days=Config.setting.Function.HistoryRetentionTime,
                 ),
             )
-            for name, clean in (
-                ("诊断文件清理", Config.clean_debug_diagnostics),
-                ("MaaFW 原生日志清理", Config.clean_maafw_native_debug_logs),
-            ):
-                # 诊断清理函数是纯同步文件 IO，丢工作线程执行，别占用事件循环
-                await self._run_loop_step(name, partial(asyncio.to_thread, clean))
+            await self._run_loop_step(
+                "诊断文件清理",
+                partial(asyncio.to_thread, Config.clean_debug_diagnostics),
+            )
+            await self._run_loop_step(
+                "MaaFW 原生日志清理",
+                Config.maafw_maintenance.clean_native_debug_logs,
+            )
 
         while True:
-            await self._run_loop_step("统计上报", upload_statistics)
             await self._run_loop_step("遥测日活", record_telemetry_active)
             await self._run_loop_step("日志清理", clean_expired_data)
             await asyncio.sleep(3600)
@@ -276,7 +410,7 @@ class _MainTimer:
                 logger.info(f"{name}已恢复正常")
 
     @logger.catch()
-    async def timed_start(self):
+    async def timed_start(self, *, startup: bool = False):
         """定时启动代理任务
 
         以「上次检查 → 本次检查」的本地墙钟区间判定到点：计划时刻落在
@@ -293,9 +427,15 @@ class _MainTimer:
             microseconds=1
         )
         prev = self._last_timed_check
+        first_wakeup_check = prev is None and self.is_scheduled_wakeup()
         if prev is None:
-            prev_wall = minute_floor
-            real_elapsed = now_wall - minute_floor
+            # 唤醒后的初始化可能超过五分钟；只为该启动来源补跑宽限内的定时。
+            prev_wall = (
+                now_wall - TIMED_START_GRACE - timedelta(microseconds=1)
+                if first_wakeup_check
+                else minute_floor
+            )
+            real_elapsed = now_wall - prev_wall
         else:
             prev_wall = min(prev.replace(tzinfo=None), minute_floor)
             real_elapsed = now.astimezone(timezone.utc) - prev.astimezone(timezone.utc)
@@ -308,47 +448,57 @@ class _MainTimer:
             if key[2].date() >= now_wall.date() - timedelta(days=1)
         }
 
-        for uid, queue in Config.QueueConfig.items():
-            # 检查区间已前移，一个队列的配置读不出来不能连带丢掉其余队列的到点
+        for uid, queue in list(Config.QueueConfig.items()):
             try:
+                check_start = prev_wall
+                if first_wakeup_check:
+                    # 冷启动不保留本轮去重集合，不能重跑持久化记录之前的旧槽。
+                    check_start = max(
+                        check_start, queue.Data.LastTimedStart.replace(tzinfo=None)
+                    )
                 due = self._due_timed_slots(
-                    uid, queue, prev_wall, now_wall, real_elapsed
+                    uid, queue, check_start, now_wall, real_elapsed
                 )
-            except Exception as e:
-                logger.opt(exception=e).error(f"读取队列定时设置失败：{uid}")
-                continue
-
-            if not due:
-                continue
-
-            # 同一队列一次检查内只唤起一次，多个到点的时间槽一并记为已触发
-            for time_set_id, planned in due:
-                self._timed_fired.add((str(uid), time_set_id, planned))
-            planned = max(planned for _, planned in due)
-
-            if now_wall - planned >= timedelta(minutes=1):
-                logger.info(f"补跑错过的定时 {planned:%Y-%m-%d %H:%M}：{uid}")
-            logger.info(f"定时唤起任务：{uid}")
-            # 检查区间已前移，一个队列唤起失败不能连带跳过其余队列
-            try:
-                await TaskManager.add_task(
-                    "AutoProxy",
-                    str(uid),
-                    new_task_info={
-                        "queueId": str(uid),
-                        "taskName": f"队列 - {queue.Info.Name}",
-                        "taskType": "定时代理",
-                    },
-                    trigger_source="scheduled_task",
+                startup_due = (
+                    startup
+                    and not self.is_scheduled_wakeup()
+                    and (
+                        queue.Info.StartUpMode == "Always"
+                        or (
+                            queue.Info.StartUpMode == "DailyFirst"
+                            and queue.Data.LastStartupTime.astimezone(now.tzinfo).date()
+                            != now.date()
+                        )
+                    )
                 )
-                await queue.update(
-                    type(queue).model_validate(
-                        {"Data": {"LastTimedStart": planned.replace(tzinfo=now.tzinfo)}}
-                    ),
-                    check_visibility=False,
+                next_cycle = queue.Cycle.NextRunAt
+                cycle_due = queue.Info.CycleEnabled and (
+                    next_cycle is None or next_cycle <= now
                 )
-            except Exception as e:
-                logger.opt(exception=e).error(f"定时唤起任务失败：{uid}")
+                # 各触发条件独立创建普通任务；每项任务只有一个原因，不合并派发。
+                for reason, matched in (
+                    (TaskTriggerReason.STARTUP, startup_due),
+                    (TaskTriggerReason.TIMED, bool(due)),
+                    (TaskTriggerReason.CYCLE, cycle_due),
+                ):
+                    if not matched:
+                        continue
+                    try:
+                        await TaskManager.start(
+                            TaskMode.AUTO_PROXY,
+                            {0: {"uid": str(uid)}},
+                            trigger=reason,
+                        )
+                    except Exception as error:
+                        logger.opt(exception=error).error(
+                            f"队列 {reason.value} 触发失败：{uid}"
+                        )
+                        continue
+                    if reason == TaskTriggerReason.TIMED:
+                        for time_set_id, planned in due:
+                            self._timed_fired.add((str(uid), time_set_id, planned))
+            except Exception as error:
+                logger.opt(exception=error).error(f"队列触发失败：{uid}")
 
     def _due_timed_slots(
         self,
@@ -359,10 +509,6 @@ class _MainTimer:
         real_elapsed: timedelta,
     ) -> list[tuple[str, datetime]]:
         """列出队列在本次检查区间内到点、且仍在补跑窗口内的 (时间槽, 计划时刻)。"""
-
-        # 循环队列由队列项各自的周期驱动，定时设置对它不生效
-        if queue.Info.CycleEnabled:
-            return []
 
         if not queue.Info.TimeEnabled:
             return []
@@ -382,8 +528,8 @@ class _MainTimer:
 
                 key = (str(uid), str(time_set_id), planned)
                 # 避免重复调起任务：本次运行内按时间槽与计划时刻去重（当天改了时间的
-                # 槽按新时刻照常触发），重启后靠持久化的 LastTimedStart 兜住同一分钟
-                if key in self._timed_fired or (planned == last_timed_start):
+                # 槽按新时刻照常触发），重启后由专属 LastTimedStart 去重，其他原因不占用定时槽。
+                if key in self._timed_fired or planned <= last_timed_start:
                     continue
 
                 # 迟到时长按真实流逝时间封顶：春季跳表时墙钟跨过一小时，真实只过了一瞬
@@ -413,7 +559,10 @@ class _MainTimer:
             logger.debug("游戏社区签到后台任务正在执行，跳过重复派发")
             return
 
-        task = asyncio.create_task(self.try_community_for_task(source="startup"))
+        task = asyncio.create_task(
+            self.try_community_for_task(source="startup"),
+            context=detached_process_context(),
+        )
         self.community_sign_task = task
         task.add_done_callback(self._on_community_sign_done)
 
@@ -446,7 +595,10 @@ class _MainTimer:
             on_completed([])
             return
 
-        task = asyncio.create_task(self.try_community_for_task(source=source))
+        task = asyncio.create_task(
+            self.try_community_for_task(source=source),
+            context=detached_process_context(),
+        )
         self.community_sign_task = task
         task.add_done_callback(self._on_community_sign_done)
 
@@ -477,13 +629,11 @@ class _MainTimer:
                 )
                 if pending:
                     return False
-            if self._drain_notifications is None:
-                raise RuntimeError("定时器的通知等待能力尚未装配")
-            if not await self._drain_notifications(
+            if not await Notify.tasks.drain_notifications(
                 max(0, deadline - asyncio.get_running_loop().time())
             ):
                 return False
-            if not await self.community_notifier.drain(
+            if not await Notify.community.drain(
                 max(0, deadline - asyncio.get_running_loop().time())
             ):
                 return False
@@ -495,25 +645,21 @@ class _MainTimer:
         self, *, source: CommunityTriggerSource = "scheduled"
     ) -> list[dict[str, object]]:
         """执行游戏社区签到并按触发来源决定通知方式。"""
-        from app.core.community_sign import (
-            CommunitySignInProgressError,
-            community_sign_flow,
-            run_community_sign_in,
-        )
-        from app.tools.community import format_community_sign_results
+        from app.core.community.sign import CommunitySignInProgressError
+        from app.tools import community as _tool_community
 
         today = datetime.now(tz=UTC8).strftime("%Y-%m-%d")
 
         try:
             # 流程锁覆盖签到和结果落盘，通知在锁外发送。
-            async with community_sign_flow():
+            async with Community.community_sign_flow():
                 logger.info("开始执行游戏社区签到")
-                results = await run_community_sign_in(force=False)
+                results = await Community.run_community_sign_in(force=False)
 
                 # 如果所有用户都已签到（无新结果），保留已有结果
                 if not results:
                     logger.info("所有用户今日已签到，跳过")
-                    if all_community_accounts_signed(
+                    if Community.all_community_accounts_signed(
                         Config.ToolsConfig.GameSign_Accounts, today
                     ):
                         await Config.ToolsConfig.update(
@@ -525,11 +671,11 @@ class _MainTimer:
                     return []
 
                 # 格式化并合并结果
-                formatted = format_community_sign_results(results)
+                formatted = _tool_community.format_community_sign_results(results)
                 await Config.update_community_results(formatted)
 
                 # 检查是否所有用户都已签到，更新全局 LastSignDate
-                if all_community_accounts_signed(
+                if Community.all_community_accounts_signed(
                     Config.ToolsConfig.GameSign_Accounts, today
                 ):
                     await Config.ToolsConfig.update(
@@ -544,7 +690,7 @@ class _MainTimer:
             # 任务触发的结果由任务完成通知消费；其它自动来源单独发送。
             if source not in TASK_COMMUNITY_SOURCES:
                 try:
-                    failed_channels = await self.community_notifier.send(
+                    failed_channels = await Notify.community.send(
                         community_notification_results(results)
                     )
                 except Exception as exc:
@@ -585,7 +731,7 @@ class _MainTimer:
     def _has_pending_community_sign(self, *, source: CommunityTriggerSource) -> bool:
         """共享后台派发和直接执行的触发条件，未启用或今日已完成时立即跳过。"""
 
-        if not should_run_community_for_source(
+        if not Community.should_run_community_for_source(
             enabled=Config.ToolsConfig.GameSign.Enabled,
             run_on_startup=Config.ToolsConfig.GameSign.RunOnStartup,
             source=source,
@@ -594,9 +740,12 @@ class _MainTimer:
 
         today = datetime.now(tz=UTC8).strftime("%Y-%m-%d")
 
-        return not all_community_accounts_signed(
+        return not Community.all_community_accounts_signed(
             Config.ToolsConfig.GameSign_Accounts, today
         )
 
 
 MainTimer = _MainTimer()
+
+
+__all__ = ["MainTimer"]

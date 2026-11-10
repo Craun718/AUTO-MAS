@@ -3,26 +3,26 @@
     <!-- 设置区：一行一事（标签 / 说明 / 控件），不再横向挤一行 -->
     <div class="overview-settings">
       <div class="setting-row">
-        <span class="setting-label">{{ t('maaCopilot.enableTitle') }}</span>
-        <span class="setting-desc">{{ t('maaCopilot.enableDesc') }}</span>
+        <span class="setting-label">{{ t('core.maaCopilot.enableTitle') }}</span>
+        <span class="setting-desc">{{ t('core.maaCopilot.enableDesc') }}</span>
         <a-switch
           class="setting-control"
-          :aria-label="t('maaCopilot.enableTitle')"
+          :aria-label="t('core.maaCopilot.enableTitle')"
           :checked="enabled"
           :disabled="loading"
           @change="emit('save', 'Task.IfCultivate', $event)"
         />
       </div>
       <div class="setting-row">
-        <span class="setting-label">{{ t('edit.maaCultivateSklandTitle') }}</span>
-        <span class="setting-desc">{{ t('maaCopilot.bindingDesc') }}</span>
+        <span class="setting-label">{{ t('core.edit.maaCultivateSklandTitle') }}</span>
+        <span class="setting-desc">{{ t('core.maaCopilot.bindingDesc') }}</span>
         <div class="setting-control binding-control">
           <a-select
-            :aria-label="t('edit.maaCultivateSklandTitle')"
+            :aria-label="t('core.edit.maaCultivateSklandTitle')"
             :value="sklandBoundComposite"
             :options="sklandRoleOptionsWithBound"
             :loading="sklandRoleLoading"
-            :placeholder="t('edit.maaCultivateSklandRole')"
+            :placeholder="t('core.edit.maaCultivateSklandRole')"
             :disabled="loading"
             allow-clear
             @dropdown-visible-change="onRoleDropdownVisible"
@@ -33,19 +33,36 @@
       <div v-if="sklandRoleError" class="setting-error">{{ sklandRoleError }}</div>
       <!-- 执行设置直接平铺；自动培养的版本与口径说明收在行尾 ? -->
       <div class="setting-row">
-        <span class="setting-label">{{ t('maaCopilot.executionSettings') }}</span>
+        <span class="setting-label">{{ t('core.maaCopilot.executionSettings') }}</span>
         <div class="setting-control execution-checks">
+          <span class="monthly-card-setting">
+            <a-checkbox
+              :checked="formData?.Task?.CultivateMonthlyCard ?? false"
+              :disabled="loading"
+              @change="emit('save', 'Task.CultivateMonthlyCard', $event.target.checked)"
+              >{{ t('core.maaCopilot.monthlyCard') }}</a-checkbox
+            >
+            <a-tooltip :title="t('core.maaCopilot.monthlyCardHint')" :trigger="['hover', 'focus']">
+              <button
+                type="button"
+                class="setting-help"
+                :aria-label="t('core.maaCopilot.monthlyCardHint')"
+              >
+                <QuestionCircleOutlined aria-hidden="true" />
+              </button>
+            </a-tooltip>
+          </span>
           <a-checkbox
             :checked="formData?.Task?.CultivateAutoRaise ?? false"
             :disabled="loading"
             @change="emit('save', 'Task.CultivateAutoRaise', $event.target.checked)"
-            >{{ t('edit.maaCultivateAutoRaise') }}</a-checkbox
+            >{{ t('core.edit.maaCultivateAutoRaise') }}</a-checkbox
           >
           <a-checkbox
             :checked="formData?.Task?.CultivateSkipDuringActivity ?? false"
             :disabled="loading"
             @change="emit('save', 'Task.CultivateSkipDuringActivity', $event.target.checked)"
-            >{{ t('edit.maaCultivateSkipActivity') }}</a-checkbox
+            >{{ t('core.edit.maaCultivateSkipActivity') }}</a-checkbox
           >
           <a-checkbox
             :checked="formData?.Task?.CultivateSkipDuringResourceCollection ?? false"
@@ -53,7 +70,7 @@
             @change="
               emit('save', 'Task.CultivateSkipDuringResourceCollection', $event.target.checked)
             "
-            >{{ t('edit.maaCultivateSkipResource') }}</a-checkbox
+            >{{ t('core.edit.maaCultivateSkipResource') }}</a-checkbox
           >
           <a-tooltip :title="executionHint" :trigger="['hover', 'focus']">
             <button type="button" class="setting-help" :aria-label="executionHint">
@@ -62,28 +79,59 @@
           </a-tooltip>
         </div>
       </div>
+      <div v-for="field in cultivateQuotas" :key="field.key" class="setting-row">
+        <span class="setting-label">{{ t(field.labelKey) }}</span>
+        <span class="setting-desc">{{ t('core.maaStaminaPipeline.quotaCountHint') }}</span>
+        <a-input-number
+          class="setting-control quota-control"
+          :value="formData?.Task?.[field.key]"
+          :min="0"
+          :max="9999"
+          :precision="0"
+          allow-clear
+          :placeholder="t('core.maaStaminaPipeline.quotaCountPlaceholder')"
+          :disabled="loading"
+          @change="emit('save', 'Task.' + field.key, $event)"
+        />
+      </div>
     </div>
     <div class="overview-stats" :class="{ 'overview-stats-paused': !enabled }">
       <a-statistic
-        :title="t('maaCopilot.statOperators')"
+        :title="t('core.maaCopilot.statOperators')"
         :value="statOperators"
-        :suffix="t('maaCopilot.statOperatorsUnit')"
+        :suffix="t('core.maaCopilot.statOperatorsUnit')"
       />
       <a-statistic
-        :title="t('maaCopilot.statGoals')"
+        :title="t('core.maaCopilot.statGoals')"
         :value="statGoals"
-        :suffix="t('maaCopilot.statGoalsUnit')"
+        :suffix="t('core.maaCopilot.statGoalsUnit')"
       />
       <a-statistic
-        :title="t('maaCopilot.statMaterials')"
+        :title="t('core.maaCopilot.statMaterials')"
         :value="statMaterials"
-        :suffix="t('maaCopilot.statMaterialsUnit')"
+        :suffix="t('core.maaCopilot.statMaterialsUnit')"
       />
       <a-statistic
-        :title="t('maaCopilot.statSanity')"
+        :title="t('core.maaCopilot.statSanity')"
         :value="statSanity"
-        :suffix="statSanity === '—' ? undefined : t('edit.maaCultivateSanityUnit')"
+        :suffix="statSanity === '—' ? undefined : t('core.edit.maaCultivateSanityUnit')"
       />
+      <a-statistic class="material-time-stat" :value="statMaterialTime" aria-live="polite">
+        <template #title>
+          <span class="stat-title">
+            {{ t('core.maaCopilot.statMaterialTime') }}
+            <a-tooltip :title="t('core.maaCopilot.materialTimeHint')" :trigger="['hover', 'focus']">
+              <button
+                type="button"
+                class="setting-help stat-help"
+                :aria-label="t('core.maaCopilot.materialTimeHint')"
+              >
+                <QuestionCircleOutlined aria-hidden="true" />
+              </button>
+            </a-tooltip>
+          </span>
+        </template>
+      </a-statistic>
     </div>
   </section>
 </template>
@@ -96,6 +144,17 @@ import type { CultivatePreviewOut } from '@/api'
 import { listGoals, parseCultivateTargets } from './cultivateTargets'
 
 type SelectOption = { label: string; value: string }
+type QuotaField = { key: string; labelKey: string }
+
+const DAILY_SANITY = 288
+const WEEKLY_SANITY = 240
+const MONTHLY_CARD_SANITY = 80
+
+/* 理智药与源石在 MAA 侧同构；留空沿用 MAA 原计划设置，填数字才覆盖 */
+const cultivateQuotas: QuotaField[] = [
+  { key: 'CultivateMedicineNumb', labelKey: 'core.maaStaminaPipeline.cultivateMedicineCount' },
+  { key: 'CultivateStoneNumb', labelKey: 'core.maaStaminaPipeline.cultivateStoneCount' },
+]
 
 const props = defineProps<{
   formData: any
@@ -113,6 +172,8 @@ const props = defineProps<{
   loadSklandRoleOptions: () => Promise<void>
   /** 养成需求预览（后端纯计算结果） */
   cultivatePreview: CultivatePreviewOut | null
+  cultivatePreviewLoading: boolean
+  cultivatePreviewError: string
 }>()
 
 const emit = defineEmits<{ save: [key: string, value: unknown] }>()
@@ -120,7 +181,9 @@ const emit = defineEmits<{ save: [key: string, value: unknown] }>()
 const { t } = useI18n()
 
 const executionHint = computed(() =>
-  [t('edit.maaCultivateAutoRaiseHint'), t('edit.maaCultivateAutoRaiseVersionHint')].join('\n')
+  [t('core.edit.maaCultivateAutoRaiseHint'), t('core.edit.maaCultivateAutoRaiseVersionHint')].join(
+    '\n'
+  )
 )
 
 // ── 森空岛绑定 ──
@@ -131,7 +194,7 @@ const sklandRoleOptionsWithBound = computed(() => {
   }
   // 选项未加载时的兜底项：只标「已绑定角色」，不暴露 uid
   return [
-    { label: t('edit.maaCultivateSklandBoundRole'), value: bound },
+    { label: t('core.edit.maaCultivateSklandBoundRole'), value: bound },
     ...props.sklandRoleOptions,
   ]
 })
@@ -173,7 +236,23 @@ const statGoals = computed(() =>
   )
 )
 const statMaterials = computed(() => props.cultivatePreview?.demands.length ?? 0)
-const statSanity = computed(() => props.cultivatePreview?.totalExpectedSanity ?? '—')
+const statSanity = computed(() =>
+  props.cultivatePreviewLoading || props.cultivatePreviewError
+    ? '—'
+    : (props.cultivatePreview?.totalExpectedSanity ?? '—')
+)
+const statMaterialTime = computed(() => {
+  if (props.cultivatePreviewLoading) return t('core.edit.maaCultivatePreviewComputing')
+  const sanity = props.cultivatePreview?.totalExpectedSanity
+  if (props.cultivatePreviewError || sanity == null || !statGoals.value) return '—'
+  if (sanity === 0) return t('core.maaCopilot.materialTimeNoSanity')
+  // 周补给均摊至每日；月卡按整个估算期间持续持有计算。
+  const dailySanity =
+    DAILY_SANITY +
+    WEEKLY_SANITY / 7 +
+    (props.formData?.Task?.CultivateMonthlyCard ? MONTHLY_CARD_SANITY : 0)
+  return t('core.maaCopilot.materialTimeDays', { days: Math.ceil(sanity / dailySanity) })
+})
 </script>
 
 <style scoped>
@@ -226,6 +305,10 @@ const statSanity = computed(() => props.cultivatePreview?.totalExpectedSanity ??
   width: 220px;
 }
 
+.quota-control {
+  width: 160px;
+}
+
 .setting-error {
   padding: 4px 0 8px 104px;
   font-size: 12px;
@@ -234,13 +317,22 @@ const statSanity = computed(() => props.cultivatePreview?.totalExpectedSanity ??
 
 .execution-checks {
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 4px 24px;
 }
 
 .execution-checks .ant-checkbox-wrapper {
   margin-inline-start: 0;
+}
+
+.monthly-card-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 /* 行尾 ? 说明按钮（可聚焦，对齐 PipelineRow 的 row-help 口径） */
@@ -279,6 +371,17 @@ const statSanity = computed(() => props.cultivatePreview?.totalExpectedSanity ??
 
 .overview-stats-paused {
   opacity: 0.55;
+}
+
+.stat-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stat-help {
+  width: 20px;
+  height: 20px;
 }
 
 .overview-stats :deep(.ant-statistic-title) {

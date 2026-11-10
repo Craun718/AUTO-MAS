@@ -9,36 +9,31 @@
     />
     <!-- 识别口径一行摘要，完整说明收进行尾 ?（对齐 PipelineRow 的 row-help） -->
     <div class="cultivate-hint cultivate-hint-inline">
-      {{ t('maaCopilot.recognitionHintShort') }}
-      <a-tooltip :title="t('edit.maaCultivateRecognitionHint')" :trigger="['hover', 'focus']">
-        <button type="button" class="hint-help" :aria-label="t('edit.maaCultivateRecognitionHint')">
+      {{ t('core.maaCopilot.recognitionHintShort') }}
+      <a-tooltip :title="t('core.edit.maaCultivateRecognitionHint')" :trigger="['hover', 'focus']">
+        <button
+          type="button"
+          class="hint-help"
+          :aria-label="t('core.edit.maaCultivateRecognitionHint')"
+        >
           <QuestionCircleOutlined aria-hidden="true" />
         </button>
       </a-tooltip>
     </div>
     <div v-if="!sklandBound" class="cultivate-hint cultivate-hint-inline">
-      {{ t('edit.maaCultivateSklandUnboundHint') }}
+      {{ t('core.edit.maaCultivateSklandUnboundHint') }}
     </div>
 
-    <!-- 添加干员：目录选择器 + 剪贴板导入 -->
+    <!-- 添加干员：目录选择器、全部托管与剪贴板导入 -->
     <div class="cultivate-toolbar">
-      <a-select
-        :value="null"
-        :options="pickerOptions"
+      <CultivateOperatorPicker
+        :operator-catalog="operatorCatalog"
+        :selected-operator-ids="rows.map(row => row.operatorId)"
+        :disabled="editorLoading"
         :loading="operatorOptionsLoading"
-        :disabled="editorLoading || operatorOptionsLoading || availableOperatorOptions.length === 0"
-        :placeholder="operatorPlaceholder"
-        :not-found-content="pickerEmptyText"
-        show-search
-        :filter-option="false"
-        :virtual="false"
-        :get-popup-container="getPopupContainer"
-        :list-height="listHeight"
-        class="operator-picker"
-        :aria-label="t('edit.maaCultivatePickOperators')"
-        @search="handleOperatorSearch"
-        @change="handleAddOperator"
+        @add="handleAddOperator"
       />
+      <CultivateManageButton :disabled="editorLoading" :skland-bound="sklandBound" />
       <CultivateClipboardImport
         :disabled="editorLoading"
         :import-targets="importCultivateTargets"
@@ -52,8 +47,8 @@
       <a-input
         v-model:value="operatorFilter"
         class="cultivate-search"
-        :placeholder="t('edit.maaCultivateSearchOperators')"
-        :aria-label="t('edit.maaCultivateSearchOperators')"
+        :placeholder="t('core.edit.maaCultivateSearchOperators')"
+        :aria-label="t('core.edit.maaCultivateSearchOperators')"
         allow-clear
       >
         <template #prefix><SearchOutlined aria-hidden="true" /></template>
@@ -65,7 +60,11 @@
         @change="selectAllOperators($event.target.checked)"
       >
         {{
-          t(operatorFilter.trim() ? 'edit.maaCultivateSelectMatches' : 'edit.maaCultivateSelectAll')
+          t(
+            operatorFilter.trim()
+              ? 'core.edit.maaCultivateSelectMatches'
+              : 'core.edit.maaCultivateSelectAll'
+          )
         }}
       </a-checkbox>
       <a-button
@@ -73,58 +72,36 @@
         :disabled="editorLoading || !operatorSelection.size"
         @click="removeSelectedOperators"
       >
-        {{ t('edit.maaCultivateDeleteSelected', { count: operatorSelection.size }) }}
+        {{ t('core.edit.maaCultivateDeleteSelected', { count: operatorSelection.size }) }}
       </a-button>
       <a-space class="cultivate-module-toggle">
         <a-switch
           v-model:checked="showModules"
           :disabled="editorLoading"
-          :aria-label="t('edit.maaCultivateShowModules')"
+          :aria-label="t('core.edit.maaCultivateShowModules')"
         />
-        <span>{{ t('edit.maaCultivateShowModules') }}</span>
+        <span>{{ t('core.edit.maaCultivateShowModules') }}</span>
       </a-space>
     </div>
 
     <!-- 双栏：左为目标卡片列表，右为材料需求预览（sticky 跟随滚动） -->
     <div class="cultivate-body">
-      <div class="cultivate-main">
-        <a-pagination
-          v-if="filteredViews.length > OPERATOR_PAGE_SIZE"
-          v-model:current="operatorPage"
-          class="cultivate-pagination"
-          size="small"
-          :page-size="OPERATOR_PAGE_SIZE"
-          :total="filteredViews.length"
-          :show-size-changer="false"
-          :disabled="editorLoading"
-        />
-        <div v-if="filteredViews.length" class="cultivate-rows">
-          <CultivateOperatorGroup
-            v-for="view in visibleViews"
-            :key="view.operatorId"
-            :view="view"
-            :selected="operatorSelection.has(view.operatorId)"
-            :collapsed="isGroupCollapsed(view.operatorId)"
-            :busy="editorLoading"
-            :skland-bound="sklandBound"
-            @toggle-selection="toggleOperatorSelection"
-            @toggle-collapse="toggleGroup"
-            @remove="handleRemoveOperator"
-            @goal-change="handleGoalChange"
-          />
-          <!-- 已绑定但快照缺专精/模组观测：目标保留、暂停刷取，须明确提示 -->
-          <div v-if="sklandDegraded" class="cultivate-hint cultivate-hint-block">
-            {{ t('edit.maaCultivateSklandDegradedHint') }}
-          </div>
-        </div>
-        <a-empty
-          v-else
-          :description="
-            t(operatorFilter.trim() ? 'edit.maaCultivateSearchEmpty' : 'edit.maaCultivateEmpty')
-          "
-          :image-style="{ height: '48px' }"
-        />
-      </div>
+      <CultivateOperatorList
+        v-model:page="operatorPage"
+        :views="filteredViews"
+        :page-size="OPERATOR_PAGE_SIZE"
+        :loading="operatorOptionsLoading && !operatorCatalog.length"
+        :busy="editorLoading"
+        :selected="operatorSelection"
+        :collapsed="collapsedGroups"
+        :skland-bound="sklandBound"
+        :skland-degraded="sklandDegraded"
+        :filter-active="!!operatorFilter.trim()"
+        @toggle-selection="toggleOperatorSelection"
+        @toggle-collapse="toggleGroup"
+        @remove="handleRemoveOperator"
+        @goal-change="handleGoalChange"
+      />
       <aside class="cultivate-side">
         <CultivatePreviewPanel
           v-if="rows.length"
@@ -142,7 +119,7 @@
       rel="noreferrer"
       @click="handleExternalLink"
     >
-      {{ t('edit.maaDataSourceYituliu') }}
+      {{ t('core.edit.maaDataSourceYituliu') }}
     </a-typography-link>
   </div>
 </template>
@@ -152,12 +129,12 @@ import { QuestionCircleOutlined, SearchOutlined } from '@ant-design/icons-vue'
 import { Modal } from 'ant-design-vue'
 import type { CultivatePreviewOut } from '@/api'
 import { handleExternalLink } from '@/utils/openExternal'
-import { pinyin } from 'pinyin-pro'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
-import CultivateOperatorGroup from './CultivateOperatorGroup.vue'
+import CultivateOperatorList from './CultivateOperatorList.vue'
 import CultivatePreviewPanel from './CultivatePreviewPanel.vue'
 import CultivateClipboardImport from './CultivateClipboardImport.vue'
-import { usePlanSelectPopup } from './usePlanSelectPopup'
+import CultivateOperatorPicker from './CultivateOperatorPicker.vue'
+import CultivateManageButton from './CultivateManageButton.vue'
 import {
   buildCultivateOperatorViews,
   hasUnknownDimensionGoals,
@@ -273,16 +250,8 @@ const allOperatorsSelected = computed(
   () => filteredViews.value.length > 0 && selectedVisibleCount.value === filteredViews.value.length
 )
 
-const visibleViews = computed(() =>
-  filteredViews.value.slice(
-    (operatorPage.value - 1) * OPERATOR_PAGE_SIZE,
-    operatorPage.value * OPERATOR_PAGE_SIZE
-  )
-)
-
 const handleAddOperator = (operatorId: string) => {
   if (!operatorId) return
-  operatorSearch.value = ''
   operatorFilter.value = ''
   const catalogEntry = props.operatorCatalog.find(entry => entry.value === operatorId)
   persist(appendOperator(rows.value, operatorId, [], catalogEntry?.maxElite ?? 2))
@@ -312,86 +281,17 @@ const selectAllOperators = (checked: boolean) => {
 const removeSelectedOperators = () => {
   const selected = new Set(operatorSelection.value)
   Modal.confirm({
-    title: t('edit.maaCultivateDeleteSelected', { count: selected.size }),
-    content: t('edit.maaCultivateDeleteSelectedConfirm', { count: selected.size }),
-    okText: t('common.confirm'),
-    cancelText: t('common.cancel'),
+    title: t('core.edit.maaCultivateDeleteSelected', { count: selected.size }),
+    content: t('core.edit.maaCultivateDeleteSelectedConfirm', { count: selected.size }),
+    okText: t('core.common.confirm'),
+    cancelText: t('core.common.cancel'),
     okType: 'danger',
     onOk: () => persist(rows.value.filter(row => !selected.has(row.operatorId))),
   })
 }
 
-// ── 目录选择器：搜索驱动——未输入时不给默认列表（427 条目录无浏览价值），
-// 输入后按名称/ID/拼音匹配全量结果；内置过滤关闭，过滤由 pickerOptions 完成 ──
-const operatorSearch = ref('')
-const handleOperatorSearch = (value: string) => {
-  operatorSearch.value = value
-}
-// 拼音索引：目录加载时一次性预计算全拼与首字母（如 银灰 → yinhui / yh），
-// 按目录 value 键存，输入纯拉丁时参与子串匹配
-const pickerPinyinIndex = computed(() => {
-  const index = new Map<string, { full: string; initials: string }>()
-  for (const option of props.operatorCatalog) {
-    index.set(option.value, {
-      full: pinyin(option.label, { toneType: 'none', type: 'array' }).join('').toLowerCase(),
-      initials: pinyin(option.label, {
-        pattern: 'first',
-        toneType: 'none',
-        type: 'array',
-      })
-        .join('')
-        .toLowerCase(),
-    })
-  }
-  return index
-})
-// 已添加的干员不再出现在选择器里（Set 查找，目录 427 条 × 目标行）；
-// 无任何可达目标的干员列出但不可选并说明原因——
-// 直接隐藏会让用户以为目录缺人（决策 40）
-const selectedOperatorIds = computed(() => new Set(rows.value.map(row => row.operatorId)))
-const noGoalReason = (entry: OperatorCatalogEntry): string =>
-  t(entry.dataMissing ? 'edit.maaCultivateNoGoalDataMissing' : 'edit.maaCultivateNoGoalTier')
-const availableOperatorOptions = computed(() =>
-  props.operatorCatalog
-    .filter(option => !selectedOperatorIds.value.has(option.value))
-    .map(option =>
-      option.maxElite > 0 ||
-      option.maxSkillLevel > 1 ||
-      option.skills.length ||
-      option.modules.length
-        ? { label: option.label, value: option.value }
-        : {
-            label: `${option.label}（${noGoalReason(option)}）`,
-            value: option.value,
-            disabled: true,
-          }
-    )
-)
-const pickerOptions = computed(() => {
-  const text = operatorSearch.value.trim().toLowerCase()
-  if (!text) return []
-  const pinyinText = /^[a-z0-9]+$/.test(text) ? text : ''
-  return availableOperatorOptions.value.filter(option => {
-    if (option.label.toLowerCase().includes(text) || option.value.toLowerCase().includes(text)) {
-      return true
-    }
-    const py = pinyinText && pickerPinyinIndex.value.get(option.value)
-    return !!py && (py.full.includes(pinyinText) || py.initials.includes(pinyinText))
-  })
-})
-const operatorPlaceholder = computed(() =>
-  availableOperatorOptions.value.length
-    ? t('maaCopilot.pickerSearchHint')
-    : t('edit.maaCultivateNoOperators')
-)
-// 空输入引导输入，输入后无匹配才报"没有匹配的干员"
-const pickerEmptyText = computed(() =>
-  operatorSearch.value.trim() ? t('edit.maaCultivateSearchEmpty') : t('maaCopilot.pickerSearchHint')
-)
-
 // ── 折叠与定位（导入后展开并翻到对应页） ──
 const collapsedGroups = ref(new Set<string>())
-const isGroupCollapsed = (operatorId: string) => collapsedGroups.value.has(operatorId)
 const toggleGroup = (operatorId: string) => {
   const next = new Set(collapsedGroups.value)
   if (next.has(operatorId)) {
@@ -479,8 +379,6 @@ watch(rows, (nextRows, _previousRows, onCleanup) => {
 onMounted(() => {
   void props.loadCultivatePreview(serializeCultivateTargets(rows.value))
 })
-
-const { getPopupContainer, listHeight } = usePlanSelectPopup()
 </script>
 
 <style scoped>
@@ -498,10 +396,6 @@ const { getPopupContainer, listHeight } = usePlanSelectPopup()
   align-items: center;
   gap: 4px;
   margin: 0 0 6px;
-}
-
-.cultivate-hint-block {
-  margin-top: 4px;
 }
 
 /* 行尾 ? 说明按钮（可聚焦，对齐 PipelineRow 的 row-help 口径） */
@@ -573,11 +467,6 @@ const { getPopupContainer, listHeight } = usePlanSelectPopup()
   align-items: flex-start;
 }
 
-.cultivate-main {
-  flex: 1 1 460px;
-  min-width: 0;
-}
-
 .cultivate-side {
   flex: 1 1 340px;
   min-width: 0;
@@ -589,18 +478,6 @@ const { getPopupContainer, listHeight } = usePlanSelectPopup()
     position: sticky;
     top: 16px;
   }
-}
-
-.cultivate-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.cultivate-pagination {
-  display: flex;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
 }
 
 /* 一图流数据署名（CC BY-NC 4.0 授权条件，方案 §5.4/决策 3）；链接走系统浏览器 */

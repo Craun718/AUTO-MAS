@@ -5,15 +5,15 @@
         <div class="mask-icon">
           <SettingOutlined :style="{ fontSize: '48px', color: 'var(--ant-color-primary)' }" />
         </div>
-        <h2 class="mask-title">{{ t('edit.maaendConfigurationProgress') }}</h2>
+        <h2 class="mask-title">{{ t('core.edit.maaendConfigurationProgress') }}</h2>
         <p class="mask-description">
-          {{ t('edit.scriptLevelMaaendConfiguration2') }}
+          {{ t('core.edit.scriptLevelMaaendConfiguration2') }}
           <br />
-          {{ t('edit.clickSaveConfigurationWhen') }}
+          {{ t('core.edit.clickSaveConfigurationWhen') }}
         </p>
         <div class="mask-actions">
           <a-button v-if="maaEndTaskId" type="primary" size="large" @click="handleSaveMaaEndConfig">
-            {{ t('edit.saveConfiguration') }}
+            {{ t('core.edit.saveConfiguration') }}
           </a-button>
         </div>
       </div>
@@ -32,36 +32,40 @@
         <template #icon>
           <SettingOutlined />
         </template>
-        {{ showMaaEndConfigMask ? '正在配置' : '配置 MaaEnd' }}
+        {{ showMaaEndConfigMask ? t('core.comp.configuring') : t('core.comp.configureMaaend') }}
       </a-button>
     </template>
   </ScriptEditHeader>
 
   <ConfigLockPanel :script-id="scriptId" content-class="script-edit-content">
-    <a-card :title="t('edit.maaendScriptConfiguration')" :loading="pageLoading" class="config-card">
+    <a-card
+      :title="t('core.edit.maaendScriptConfiguration')"
+      :loading="pageLoading"
+      class="config-card"
+    >
       <template #extra>
         <a-tag class="type-tag">MaaEnd</a-tag>
       </template>
 
-      <a-alert :message="t('edit.important')" type="warning" show-icon class="notice-alert">
+      <a-alert :message="t('core.edit.important')" type="warning" show-icon class="notice-alert">
         <template #description>
           <div class="notice-content">
-            <p>{{ t('edit.k60SecondsRecommendedDefault') }}</p>
+            <p>{{ t('core.edit.k60SecondsRecommendedDefault') }}</p>
             <p>
-              {{ t('edit.maaendAdapterStillUnder') }}
+              {{ t('core.edit.maaendAdapterStillUnder') }}
               <a
                 :href="MAS_QQ_GROUP_URL"
                 target="_blank"
                 rel="noopener noreferrer"
                 @click="handleExternalLink"
-                >QQ群</a
+                >{{ t('core.edit.qqGroup') }}</a
               >
-              {{ t('edit.reportIssueGo') }}
+              {{ t('core.edit.reportIssueGo') }}
               <a
                 href="https://github.com/AUTO-MAS-Project/AUTO-MAS/issues/149"
                 @click="handleExternalLink"
-                >BUG收集页</a
-              >留言
+                >{{ t('core.edit.bugReportPage') }}</a
+              >{{ t('core.edit.leaveMessage') }}
             </p>
           </div>
         </template>
@@ -70,22 +74,21 @@
       <a-form ref="formRef" :model="formData" :rules="rules" layout="vertical" class="config-form">
         <div class="form-section">
           <div class="section-header">
-            <h3>{{ t('edit.basicInfo') }}</h3>
+            <h3>{{ t('core.edit.basicInfo') }}</h3>
           </div>
           <a-row :gutter="24">
             <a-col :span="8">
               <a-form-item name="name">
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.scriptName') }}
-                    <a-tooltip :title="t('edit.tellsMaaendScriptInstances')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.scriptName')"
+                    :hint="t('core.edit.tellsMaaendScriptInstances')"
+                    variant="form"
+                  />
                 </template>
                 <a-input
                   v-model:value="formData.name"
-                  :placeholder="t('edit.enterScriptName')"
+                  :placeholder="t('core.edit.enterScriptName')"
                   size="large"
                   @blur="handleChange('Info', 'Name', formData.name)"
                 />
@@ -94,28 +97,19 @@
             <a-col :span="16">
               <a-form-item name="path" :rules="rules.path">
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.maaendPath') }}
-                    <a-tooltip :title="t('edit.pickDirectoryHoldingMaaend2')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-group compact class="path-input-group">
-                  <a-input
-                    v-model:value="formData.path"
-                    :placeholder="t('edit.pickDirectoryHoldingMaaend')"
-                    size="large"
-                    class="path-input"
-                    readonly
+                  <FieldLabelWithHint
+                    :text="t('core.edit.maaendPath')"
+                    :hint="t('core.edit.pickDirectoryHoldingMaaend2')"
+                    variant="form"
                   />
-                  <a-button size="large" class="path-button" @click="selectMaaEndPath">
-                    <template #icon>
-                      <FolderOpenOutlined />
-                    </template>
-                    {{ t('edit.pickDirectory') }}
-                  </a-button>
-                </a-input-group>
+                </template>
+                <PathPickerField
+                  v-model="formData.path"
+                  mode="folder"
+                  :placeholder="t('core.edit.pickDirectoryHoldingMaaend')"
+                  :pick-label="t('core.edit.pickDirectory')"
+                  @pick="selectMaaEndPath"
+                />
               </a-form-item>
             </a-col>
           </a-row>
@@ -123,19 +117,18 @@
 
         <div class="form-section">
           <div class="section-header">
-            <h3>{{ t('edit.gameConfiguration') }}</h3>
+            <h3>{{ t('core.edit.gameConfiguration') }}</h3>
           </div>
 
           <a-row :gutter="24">
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.controller') }}
-                    <a-tooltip :title="t('edit.pickHowGameControlled')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.controller')"
+                    :hint="t('core.edit.pickHowGameControlled')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="maaEndConfig.Game.ControllerType"
@@ -150,12 +143,11 @@
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.closeGameAfterTask2') }}
-                    <a-tooltip :title="t('edit.whetherGameClosesAfter')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.closeGameAfterTask2')"
+                    :hint="t('core.edit.whetherGameClosesAfter')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="maaEndConfig.Game.CloseOnFinish"
@@ -190,41 +182,32 @@
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.gamePath') }}
-                    <a-tooltip :title="t('edit.pickEndfieldExePath')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-group compact class="path-input-group">
-                  <a-input
-                    v-model:value="maaEndConfig.Game.Path"
-                    :placeholder="t('edit.pickGameExecutable')"
-                    size="large"
-                    class="path-input"
-                    readonly
+                  <FieldLabelWithHint
+                    :text="t('core.edit.gamePath')"
+                    :hint="t('core.edit.maaEndGamePathHint')"
+                    variant="form"
                   />
-                  <a-button size="large" class="path-button" @click="selectGamePath">
-                    <template #icon>
-                      <FolderOpenOutlined />
-                    </template>
-                    {{ t('edit.pickFile') }}
-                  </a-button>
-                </a-input-group>
+                </template>
+                <PathPickerField
+                  v-model="maaEndConfig.Game.Path"
+                  mode="file"
+                  :placeholder="t('core.edit.pickGameExecutable')"
+                  :pick-label="t('core.edit.pickFile')"
+                  @pick="selectGamePath"
+                />
               </a-form-item>
             </a-col>
             <a-col :span="6">
               <a-form-item>
                 <template #label>
                   <span class="form-label">
-                    {{ t('edit.launchArguments') }}
+                    {{ t('core.edit.launchArguments') }}
                     <a-tooltip
                       :title="
                         t(
                           !isMasLaunchMode
-                            ? 'edit.maaEndArgumentsUnsupported'
-                            : 'edit.commandLineArgumentsUsed'
+                            ? 'core.edit.maaEndArgumentsUnsupported'
+                            : 'core.edit.commandLineArgumentsUsed'
                         )
                       "
                     >
@@ -235,24 +218,23 @@
                 <a-input
                   v-model:value="maaEndConfig.Game.Arguments"
                   :disabled="isSaving || !isMasLaunchMode"
-                  :placeholder="t('edit.enterLaunchArguments')"
+                  :placeholder="t('core.edit.enterLaunchArguments')"
                   size="large"
                   @blur="handleChange('Game', 'Arguments', maaEndConfig.Game.Arguments)"
                 />
                 <div v-if="!isMasLaunchMode" class="control-hint">
-                  {{ t('edit.maaEndArgumentsUnsupported') }}
+                  {{ t('core.edit.maaEndArgumentsUnsupported') }}
                 </div>
               </a-form-item>
             </a-col>
             <a-col :span="6">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.waitTime') }}
-                    <a-tooltip :title="t('edit.pcControllersOnlySeconds')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.waitTime')"
+                    :hint="t('core.edit.pcControllersOnlySeconds')"
+                    variant="form"
+                  />
                 </template>
                 <a-input-number
                   v-model:value="maaEndConfig.Game.WaitTime"
@@ -266,18 +248,21 @@
             </a-col>
           </a-row>
 
+          <a-divider v-if="isWinController" orientation="left">
+            {{ t('core.edit.maaEndLaunchSettings') }}
+          </a-divider>
           <a-row v-if="isWinController" :gutter="24">
-            <a-col :span="maaEndConfig.Game.CloseOnFinish ? (showRestoreResolution ? 8 : 12) : 24">
+            <a-col :span="24">
               <a-form-item
-                :label="t('edit.maaEndSetResolution')"
+                :label="t('core.edit.maaEndSetResolution')"
                 :help="
                   !canSetResolution
                     ? t(
                         maaEndLaunchSupported
-                          ? 'edit.maaEndResolutionRequiresNative'
-                          : 'edit.maaEndResolutionUnsupported'
+                          ? 'core.edit.maaEndResolutionRequiresNative'
+                          : 'core.edit.maaEndResolutionUnsupported'
                       )
-                    : undefined
+                    : t('core.edit.maaEndLaunchSettingsHint')
                 "
               >
                 <a-select
@@ -289,8 +274,33 @@
                 />
               </a-form-item>
             </a-col>
-            <a-col v-if="maaEndConfig.Game.CloseOnFinish" :span="showRestoreResolution ? 8 : 12">
-              <a-form-item :label="t('edit.maaEndRestoreDisplayType')">
+          </a-row>
+          <MaaEndHDRField
+            v-if="isWinController && effectiveLaunchMode === 'MaaEnd'"
+            :value="maaEndConfig.Game.AutoHDR ?? 'Unchanged'"
+            :disabled="isSaving || !launchCapabilitiesReady || !maaEndLaunchSupported"
+            @change="handleAutoHDRChange('AutoHDR', $event)"
+          />
+          <a-divider v-if="isWinController && maaEndConfig.Game.CloseOnFinish" orientation="left">{{
+            t('core.edit.maaEndFinishSettings')
+          }}</a-divider>
+          <a-alert
+            v-if="
+              isWinController &&
+              maaEndConfig.Game.CloseOnFinish &&
+              restoreDisplaySelection === 'Original' &&
+              !maaEndConfig.Game.Path?.trim()
+            "
+            type="warning"
+            show-icon
+            :message="t('core.edit.maaEndRestorePathRequired')"
+          />
+          <a-row v-if="isWinController && maaEndConfig.Game.CloseOnFinish" :gutter="24">
+            <a-col :span="showRestoreResolution ? 12 : 24">
+              <a-form-item
+                :label="t('core.edit.maaEndRestoreDisplayType')"
+                :help="t('core.edit.maaEndRestoreSettingsHint')"
+              >
                 <a-select
                   :value="restoreDisplaySelection"
                   size="large"
@@ -300,8 +310,8 @@
                 />
               </a-form-item>
             </a-col>
-            <a-col v-if="showRestoreResolution" :span="8">
-              <a-form-item :label="t('edit.maaEndRestoreResolution')">
+            <a-col v-if="showRestoreResolution" :span="12">
+              <a-form-item :label="t('core.edit.maaEndRestoreResolution')">
                 <a-select
                   v-model:value="maaEndConfig.Game.RestoreResolution"
                   size="large"
@@ -323,7 +333,7 @@
             :gutter="24"
           >
             <a-col :span="12">
-              <a-form-item :label="t('edit.maaEndResolutionWidth')">
+              <a-form-item :label="t('core.edit.maaEndResolutionWidth')">
                 <a-input-number
                   v-model:value="maaEndConfig.Game.RestoreResolutionWidth"
                   :min="1"
@@ -337,7 +347,7 @@
               </a-form-item>
             </a-col>
             <a-col :span="12">
-              <a-form-item :label="t('edit.maaEndResolutionHeight')">
+              <a-form-item :label="t('core.edit.maaEndResolutionHeight')">
                 <a-input-number
                   v-model:value="maaEndConfig.Game.RestoreResolutionHeight"
                   :min="1"
@@ -352,21 +362,28 @@
             </a-col>
           </a-row>
 
+          <MaaEndHDRField
+            v-if="isWinController && maaEndConfig.Game.CloseOnFinish"
+            :value="maaEndConfig.Game.RestoreAutoHDR ?? 'Unchanged'"
+            restore
+            :disabled="isSaving"
+            @change="handleAutoHDRChange('RestoreAutoHDR', $event)"
+          />
+
           <a-row v-if="isAdbController" :gutter="24">
             <a-col :span="12">
               <a-form-item>
                 <template #label>
-                  <span class="form-label">
-                    {{ t('edit.emulator') }}
-                    <a-tooltip :title="t('edit.pickEmulatorUse')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
+                  <FieldLabelWithHint
+                    :text="t('core.edit.emulator')"
+                    :hint="t('core.edit.pickEmulatorUse')"
+                    variant="form"
+                  />
                 </template>
                 <a-select
                   v-model:value="maaEndConfig.Game.EmulatorId"
                   size="large"
-                  :placeholder="t('edit.pickEmulator')"
+                  :placeholder="t('core.edit.pickEmulator')"
                   :loading="emulatorLoading"
                   @change="handleEmulatorSelectChange"
                 >
@@ -384,12 +401,12 @@
               <a-form-item>
                 <template #label>
                   <span class="form-label">
-                    {{ t('edit.emulatorInstance') }}
+                    {{ t('core.edit.emulatorInstance') }}
                     <a-tooltip
                       :title="
                         emulatorDeviceOptions.length === 0 && !emulatorDeviceLoading
-                          ? t('edit.thisEmulatorCannotBe')
-                          : t('edit.pickEmulatorInstance')
+                          ? t('core.edit.thisEmulatorCannotBe')
+                          : t('core.edit.pickEmulatorInstance')
                       "
                     >
                       <QuestionCircleOutlined class="help-icon" />
@@ -400,14 +417,14 @@
                   v-if="showManualEmulatorIndexInput"
                   v-model:value="maaEndConfig.Game.EmulatorIndex"
                   size="large"
-                  :placeholder="t('edit.enterInstanceInfoAs')"
+                  :placeholder="t('core.edit.enterInstanceInfoAs')"
                   @blur="handleChange('Game', 'EmulatorIndex', maaEndConfig.Game.EmulatorIndex)"
                 />
                 <a-select
                   v-else
                   v-model:value="maaEndConfig.Game.EmulatorIndex"
                   size="large"
-                  :placeholder="t('edit.pickInstance')"
+                  :placeholder="t('core.edit.pickInstance')"
                   :loading="emulatorDeviceLoading"
                   :disabled="!maaEndConfig.Game.EmulatorId"
                   @change="handleChange('Game', 'EmulatorIndex', $event)"
@@ -425,85 +442,28 @@
             </a-col>
           </a-row>
 
-          <a-row v-if="isWinController" :gutter="24">
-            <a-col :span="8">
-              <a-form-item>
-                <template #label>
-                  <span class="form-label">
-                    {{ t('edit.endfieldAutoUpdate') }}
-                    <a-tooltip
-                      :title="
-                        isLauncherMode
-                          ? t('edit.maaEndAutoUpdateLauncherHint')
-                          : t('edit.endfieldAutoUpdateHint')
-                      "
-                    >
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-select
-                  v-model:value="maaEndConfig.Game.IfAutoUpdate"
-                  size="large"
-                  :options="booleanOptions"
-                  :disabled="isLauncherMode"
-                  @change="handleChange('Game', 'IfAutoUpdate', $event)"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :span="8">
-              <a-form-item>
-                <template #label>
-                  <span class="form-label">
-                    {{ t('edit.gameUpdateTimeoutMinutes') }}
-                    <a-tooltip :title="t('edit.endfieldUpdateTimeoutHint')">
-                      <QuestionCircleOutlined class="help-icon" />
-                    </a-tooltip>
-                  </span>
-                </template>
-                <a-input-number
-                  v-model:value="maaEndConfig.Game.UpdateTimeLimit"
-                  :min="1"
-                  :max="9999"
-                  :precision="0"
-                  size="large"
-                  style="width: 100%"
-                  @blur="handleUpdateTimeoutBlur"
-                />
-              </a-form-item>
-            </a-col>
-            <a-col :span="8">
-              <a-form-item :label="t('edit.endfieldManualUpdate')">
-                <a-tooltip :title="maaEndConfig.Game.Path ? '' : t('edit.pickEndfieldExePath')">
-                  <span class="endfield-update-check">
-                    <a-button
-                      size="large"
-                      :disabled="
-                        !maaEndConfig.Game.Path ||
-                        isSaving ||
-                        pageLoading ||
-                        configLocked ||
-                        updateModal.running ||
-                        updateModal.starting
-                      "
-                      @click="handleCheckUpdate"
-                    >
-                      <template #icon>
-                        <ThunderboltOutlined />
-                      </template>
-                      {{ t('edit.checkUpdates') }}
-                    </a-button>
-                  </span>
-                </a-tooltip>
-              </a-form-item>
-            </a-col>
-          </a-row>
+          <MaaEndGameUpdateSection
+            v-if="isWinController"
+            v-model:game="maaEndConfig.Game"
+            :launcher-mode="isLauncherMode"
+            :disabled="
+              isSaving || pageLoading || configLocked || updateModal.running || updateModal.starting
+            "
+            @save="(key, value) => handleChange('Game', key, value)"
+            @timeout-blur="handleUpdateTimeoutBlur"
+            @check="handleCheckUpdate"
+          />
         </div>
 
         <MaaEndRunConfigSection
           v-model:run="maaEndConfig.Run"
           @save="(key, value) => handleChange('Run', key, value)"
           @account-switch="handleAccountSwitchMethodChange"
+        />
+        <MaaEndProgramUpdateSettings
+          v-model:update="maaEndConfig.Update"
+          :ready="!pageLoading && !isInitializing"
+          @save="(key, value) => handleChange('Update', key, value)"
         />
       </a-form>
     </a-card>
@@ -516,8 +476,8 @@
     :open="updateModal.open"
     :title="
       updateModal.running
-        ? t('edit.endfieldUpdateProgressTitle')
-        : t('edit.endfieldCheckUpdateTitle')
+        ? t('core.edit.endfieldUpdateProgressTitle')
+        : t('core.edit.endfieldCheckUpdateTitle')
     "
     :confirm-loading="updateModal.starting"
     :mask-closable="!updateModal.running"
@@ -528,20 +488,25 @@
     <template v-if="updateModal.running || updateModal.done">
       <div class="update-log-area">
         <pre class="update-log-content">{{
-          updateModal.log || t('edit.endfieldUpdateConnecting')
+          updateModal.log || t('core.edit.endfieldUpdateConnecting')
         }}</pre>
       </div>
     </template>
     <template v-else>
-      <a-alert type="info" show-icon :message="t('edit.endfieldWillBeUpdated')" />
+      <a-alert type="info" show-icon :message="t('core.edit.endfieldWillBeUpdated')" />
     </template>
   </a-modal>
 </template>
 
 <script setup lang="ts">
+import FieldLabelWithHint from '@/components/FieldLabelWithHint.vue'
+import MaaEndGameUpdateSection from './components/MaaEndGameUpdateSection.vue'
+import MaaEndProgramUpdateSettings from './components/MaaEndProgramUpdateSettings.vue'
 import { requestScriptConfigStart, stopNativeConfig } from '@/composables/useTaskApi'
+import { createMaaEndScriptDraft } from './maaEndScriptDraft'
 import MaaEndRunConfigSection from './components/MaaEndRunConfigSection.vue'
 import ConfigLockPanel from '@/components/ConfigLockPanel.vue'
+import PathPickerField from '@/components/PathPickerField.vue'
 import { useI18n } from 'vue-i18n'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -552,7 +517,7 @@ import { Service } from '@/api'
 import type { MaaEndScriptConfig, ScriptType } from '@/types/script'
 import { useEmulatorDeviceOptions } from '@/composables/useEmulatorDeviceOptions'
 import { useScriptApi } from '@/composables/useScriptApi'
-import { useSaveQueue } from '@/composables/useSaveQueue'
+import { useScriptSaveMutation } from '@/composables/useScriptSaveMutation'
 import { useEmulatorOptions } from '@/composables/useEmulatorOptions'
 import { useWebSocket } from '@/composables/useWebSocket'
 import {
@@ -560,21 +525,18 @@ import {
   WS_TASK_NOTICE,
   type WSTaskNoticeData,
 } from '@/services/websocket/types'
-import { TaskCreateIn } from '@/api/models/TaskCreateIn'
+import { type TaskCreateIn } from '@/api/models/TaskCreateIn'
 import { MAS_QQ_GROUP_URL, handleExternalLink } from '@/utils/openExternal'
-import {
-  FolderOpenOutlined,
-  QuestionCircleOutlined,
-  SettingOutlined,
-  ThunderboltOutlined,
-} from '@ant-design/icons-vue'
+import { QuestionCircleOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import ScriptEditHeader from '@/components/ScriptEditHeader.vue'
 import { useMaaEndUpdate } from './useMaaEndUpdate'
 import { useMaaEndLauncher } from './useMaaEndLauncher'
 import MaaEndLauncherSection from './components/MaaEndLauncherSection.vue'
+import MaaEndHDRField from './components/MaaEndHDRField.vue'
 import { useScriptConfigLock } from '@/composables/useScriptConfigLock'
 
 const { t } = useI18n()
+const logger = window.electronAPI.getLogger('MaaEnd脚本编辑')
 
 const route = useRoute()
 const router = useRouter()
@@ -592,7 +554,20 @@ const pageLoading = ref(false)
 const scriptId = route.params.id as string
 const isInitializing = ref(true)
 // 保存串行队列：连续改动按序写回，不再被布尔互斥丢掉
-const { isSaving, enqueue } = useSaveQueue()
+const {
+  isSaving,
+  enqueue,
+  saveField: handleChange,
+} = useScriptSaveMutation({
+  scriptId,
+  isInitializing,
+  logger,
+  afterFieldSave: async (category, key) => {
+    if (FIELDS_REQUIRE_REFRESH_AFTER_SAVE.has(`${category}.${key}`)) {
+      await refreshScript()
+    }
+  },
+})
 // 该脚本的配置是否正被任务锁着：锁着时点「检查更新」只会换来后端一句「已在运行」
 const { configLocked } = useScriptConfigLock(() => scriptId)
 const { updateModal, handleCheckUpdate, startUpdate, handleUpdateModalCancel } = useMaaEndUpdate(
@@ -616,38 +591,7 @@ const formData = reactive({
   },
 })
 
-const maaEndConfig = reactive<MaaEndScriptConfig>({
-  Info: {
-    Name: '',
-    Path: '',
-  },
-  Run: {
-    HardTimeLimit: 120,
-    RunTimeLimit: 30,
-    ProxyTimesLimit: 0,
-    RunTimesLimit: 3,
-    AccountSwitchMethod: 'MAAEND',
-    TaskTransitionMethod: 'NoAction',
-  },
-  Game: {
-    ControllerType: '',
-    LaunchMode: 'Launcher',
-    Path: '',
-    LauncherPath: '',
-    Arguments: '',
-    WaitTime: 60,
-    EmulatorId: '',
-    EmulatorIndex: '',
-    SetResolution: false,
-    CloseOnFinish: true,
-    RestoreResolution: 'Off',
-    RestoreDisplayType: 'Window',
-    RestoreResolutionWidth: 1920,
-    RestoreResolutionHeight: 1080,
-    IfAutoUpdate: false,
-    UpdateTimeLimit: 240,
-  },
-})
+const maaEndConfig = reactive<MaaEndScriptConfig>(createMaaEndScriptDraft())
 
 const originalResolution = ref<string | null>(null)
 const originalDisplayType = ref<'Window' | 'Fullscreen' | null>(null)
@@ -668,34 +612,34 @@ const showRestoreResolution = computed(
 )
 
 const displayTypeOptions = computed(() => [
-  { value: 'Off', label: t('edit.maaEndResolutionUnchanged') },
+  { value: 'Off', label: t('core.edit.maaEndResolutionUnchanged') },
   {
     value: 'Original',
     label:
       originalResolution.value && originalDisplayType.value
-        ? t('edit.maaEndResolutionOriginal', {
+        ? t('core.edit.maaEndResolutionOriginal', {
             displayType:
               originalDisplayType.value === 'Fullscreen'
-                ? t('edit.maaEndResolutionFullscreen')
-                : t('edit.maaEndResolutionWindow'),
+                ? t('core.edit.maaEndResolutionFullscreen')
+                : t('core.edit.maaEndResolutionWindow'),
             resolution: originalResolution.value,
           })
-        : t('edit.maaEndResolutionRestoreOriginal'),
+        : t('core.edit.maaEndResolutionRestoreOriginal'),
   },
-  { value: 'Window', label: t('edit.maaEndResolutionWindow') },
-  { value: 'Fullscreen', label: t('edit.maaEndResolutionFullscreen') },
+  { value: 'Window', label: t('core.edit.maaEndResolutionWindow') },
+  { value: 'Fullscreen', label: t('core.edit.maaEndResolutionFullscreen') },
 ])
 
 const restoreResolutionOptions = computed(() => [
   { value: '1920x1080', label: '1920 × 1080' },
   { value: '2560x1440', label: '2560 × 1440' },
   { value: '3840x2160', label: '3840 × 2160' },
-  { value: 'Custom', label: t('edit.maaEndResolutionCustom') },
+  { value: 'Custom', label: t('core.edit.maaEndResolutionCustom') },
 ])
 
 const rules = {
-  name: [{ required: true, message: t('edit.enterScriptName'), trigger: 'blur' }],
-  path: [{ required: true, message: t('edit.pickMaaendPath'), trigger: 'blur' }],
+  name: [{ required: true, message: t('core.edit.enterScriptName'), trigger: 'blur' }],
+  path: [{ required: true, message: t('core.edit.pickMaaendPath'), trigger: 'blur' }],
 }
 
 const controllerOptions = ref<ComboBoxItem[]>([])
@@ -706,8 +650,8 @@ const launchCapabilitiesReady = ref(false)
 const defaultMaaEndController = 'Win32-Front'
 
 const booleanOptions = [
-  { label: t('edit.yes'), value: true },
-  { label: t('edit.no'), value: false },
+  { label: t('core.edit.yes'), value: true },
+  { label: t('core.edit.no'), value: false },
 ]
 
 const { emulatorLoading, emulatorOptions, loadEmulatorOptions } = useEmulatorOptions()
@@ -766,18 +710,11 @@ const showManualEmulatorIndexInput = computed(
 // 保存后回读一次界面才与落盘值一致；其余字段保存即生效不再整份回读
 const FIELDS_REQUIRE_REFRESH_AFTER_SAVE = new Set<string>(['Info.Path', 'Game.Path'])
 
-const handleChange = async (category: string, key: string, value: unknown) => {
-  if (isInitializing.value) return
-
-  await enqueue(async () => {
-    const success = await updateScript(scriptId, {
-      [category]: { [key]: value },
-    })
-    if (success && FIELDS_REQUIRE_REFRESH_AFTER_SAVE.has(`${category}.${key}`)) {
-      await refreshScript()
-    }
-    return success
-  }, `${category}.${key}`)
+const handleAutoHDRChange = async (
+  key: 'AutoHDR' | 'RestoreAutoHDR',
+  value: MaaEndScriptConfig['Game']['AutoHDR']
+) => {
+  if (await handleChange('Game', key, value)) maaEndConfig.Game[key] = value
 }
 
 const handleSetResolutionChange = async (value: unknown) => {
@@ -796,9 +733,9 @@ const showMasAccountSwitchWarning = () => {
 
   masAccountSwitchWarningShown.value = true
   Modal.warning({
-    title: t('edit.maaendMasAccountSwitchWarningTitle'),
-    content: t('edit.maaendMasAccountSwitchWarning'),
-    okText: t('edit.gotIt'),
+    title: t('core.edit.maaendMasAccountSwitchWarningTitle'),
+    content: t('core.edit.maaendMasAccountSwitchWarning'),
+    okText: t('core.edit.gotIt'),
   })
 }
 
@@ -848,6 +785,7 @@ const applyMaaEndConfig = (config: MaaEndScriptConfig) => {
   Object.assign(maaEndConfig.Info, config.Info ?? {})
   Object.assign(maaEndConfig.Run, config.Run ?? {})
   Object.assign(maaEndConfig.Game, config.Game ?? {})
+  Object.assign(maaEndConfig.Update, config.Update ?? {})
   if (config.Run?.AccountSwitchMethod == null) {
     maaEndConfig.Run.AccountSwitchMethod = 'MAAEND'
   }
@@ -931,7 +869,7 @@ const loadScript = async () => {
 
     const scriptDetail = await getScript(scriptId)
     if (!scriptDetail) {
-      if (!scriptApiError.value) message.error(t('edit.scriptDoesNotExist'))
+      if (!scriptApiError.value) message.error(t('core.edit.scriptDoesNotExist'))
       router.push('/scripts')
       return
     }
@@ -1036,7 +974,7 @@ const selectGamePath = async () => {
   if (!path) return
   const fileName = path.split(/[\\/]/).pop()
   if (fileName?.toLowerCase() !== 'endfield.exe') {
-    message.error(t('edit.pickEndfieldExe'))
+    message.error(t('core.edit.pickEndfieldExe'))
     return
   }
   const success = await enqueue(() => updateScript(scriptId, { Game: { Path: path } }), 'Game.Path')
@@ -1065,7 +1003,7 @@ const handleMaaEndConfig = async () => {
     maaEndConfigLoading.value = true
     cleanupConfigSession()
 
-    const response = await requestScriptConfigStart(scriptId)
+    const response = await requestScriptConfigStart(scriptId, undefined, 'script')
 
     if (!response?.taskId) {
       throw new Error(response?.message || '启动 MaaEnd 配置失败')
@@ -1075,7 +1013,7 @@ const handleMaaEndConfig = async () => {
       subscribe({ id: response.taskId, type: WS_TASK_NOTICE }, wsMessage => {
         const data = wsMessage.data as unknown as WSTaskNoticeData
         if (data.level === 'error') {
-          message.error(t('edit.maaendConfigurationErrorP0', { p0: data.message }))
+          message.error(t('core.edit.maaendConfigurationErrorP0', { p0: data.message }))
         }
       }),
       subscribe({ id: response.taskId, type: WS_TASK_COMPLETED }, () => {
@@ -1086,12 +1024,12 @@ const handleMaaEndConfig = async () => {
     maaEndSubscriptionIds.value = subscriptionIds
     maaEndTaskId.value = response.taskId
     showMaaEndConfigMask.value = true
-    message.success(t('edit.scriptLevelMaaendConfiguration'))
+    message.success(t('core.edit.scriptLevelMaaendConfiguration'))
 
     maaEndConfigTimeout = window.setTimeout(
       () => {
         cleanupConfigSession()
-        message.info(t('edit.maaendConfigurationSessionTimed'))
+        message.info(t('core.edit.maaendConfigurationSessionTimed'))
       },
       30 * 60 * 1000
     )
@@ -1114,7 +1052,7 @@ const handleSaveMaaEndConfig = async () => {
     }
 
     cleanupConfigSession()
-    message.success(t('edit.maaendConfigurationSaved'))
+    message.success(t('core.edit.maaendConfigurationSaved'))
   } catch (error) {
     message.error(error instanceof Error ? error.message : '保存配置失败')
   }
@@ -1175,19 +1113,7 @@ onBeforeUnmount(() => {
   animation: fadeInUp 0.6s ease-out;
 }
 
-.control-hint {
-  display: block;
-  margin-top: 4px;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--ant-color-text-tertiary);
-}
-
 /* tooltip 包着 disabled 按钮时需要一层可挂事件的容器 */
-.endfield-update-check {
-  display: inline-block;
-}
-
 .update-log-area {
   max-height: 320px;
   overflow-y: auto;
@@ -1204,11 +1130,6 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
   word-break: break-all;
   color: var(--ant-color-text);
-}
-
-.path-input-group {
-  border-radius: 8px;
-  border: 2px solid var(--ant-color-border);
 }
 
 .maaend-config-mask {

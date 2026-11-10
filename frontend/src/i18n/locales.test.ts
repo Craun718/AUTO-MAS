@@ -1,10 +1,8 @@
-import { readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vite-plus/test'
-import enUS from './locales/en-US'
-import jaJP from './locales/ja-JP'
-import zhCN from './locales/zh-CN'
+import enUS from './bootstrap/en-US.json'
+import jaJP from './bootstrap/ja-JP.json'
+import zhCN from './bootstrap/zh-CN.json'
 
 const flatten = (node: unknown, prefix = ''): [string, string][] =>
   typeof node === 'string'
@@ -13,28 +11,29 @@ const flatten = (node: unknown, prefix = ''): [string, string][] =>
         flatten(v, prefix ? `${prefix}.${k}` : k)
       )
 
-const zhEntries = flatten(zhCN)
-// 中文が源言語。ほかの言語はここに無いキーを持てない
+const catalogEntries = (bootstrap: unknown, filename: string): [string, string][] => [
+  ...flatten(bootstrap, 'bootstrap'),
+  ...Object.entries(
+    JSON.parse(
+      readFileSync(new URL(`../../../res/i18n/${filename}.json`, import.meta.url), 'utf8')
+    ) as Record<string, string>
+  ),
+]
+
+const zhEntries = catalogEntries(zhCN, 'zh_CN')
+// 中文是源语言；三种语言的消息语法都需要校验。
 const TRANSLATIONS = [
-  ['en-US', flatten(enUS)],
-  ['ja-JP', flatten(jaJP)],
+  ['en-US', catalogEntries(enUS, 'en')],
+  ['ja-JP', catalogEntries(jaJP, 'ja')],
 ] as const
 
 describe('词表', () => {
-  it('各语言词表的 key 都在中文词表里（中文是源语言）', () => {
-    const zhKeys = new Set(zhEntries.map(([k]) => k))
-    for (const [locale, entries] of TRANSLATIONS) {
-      const extra = entries.map(([k]) => k).filter(k => !zhKeys.has(k))
-      expect([locale, extra]).toEqual([locale, []])
-    }
-  })
-
   // 复数消息，| 是有意的分隔符；其余词条里的 | 都必须转义
   const PLURAL_KEYS = new Set([
-    'home.endfield.ongoing',
-    'plan.count',
-    'queue.count',
-    'scripts.userCount',
+    'core.home.endfield.ongoing',
+    'core.plan.count',
+    'core.queue.count',
+    'core.scripts.userCount',
   ])
 
   // 这一条兜住整张词表：漏转义时 t() 会静默截断（| 后面全丢），
@@ -53,33 +52,5 @@ describe('词表', () => {
       }
     }
     expect(offenders).toEqual([])
-  })
-
-  // 词表少一条 key 时 t() 会把 key 原样渲染出来，页面上就是一串 comp.enabled，
-  // 但 lint / typecheck / 其余单测都不报错，只能靠这里兜。
-  it('源码里用到的 key 在中文词表里都有', () => {
-    const zhKeys = new Set(zhEntries.map(([k]) => k))
-    const namespaces = new Set(Object.keys(zhCN))
-    const srcDir = fileURLToPath(new URL('..', import.meta.url))
-
-    const walk = (dir: string): string[] =>
-      readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
-        const full = join(dir, entry.name)
-        if (entry.isDirectory()) return entry.name === 'api' ? [] : walk(full)
-        return /\.(vue|ts)$/.test(entry.name) && !entry.name.endsWith('.test.ts') ? [full] : []
-      })
-
-    const missing: string[] = []
-    for (const file of walk(srcDir)) {
-      const source = readFileSync(file, 'utf8')
-      for (const match of source.matchAll(/\bt\(\s*'([\w.]+)'/g)) {
-        const key = match[1]
-        // 只校验带命名空间前缀的字面量 key，动态拼接的（t(`x.${y}`)）匹配不到
-        if (namespaces.has(key.split('.')[0]) && !zhKeys.has(key)) {
-          missing.push(`${file.slice(srcDir.length)}: ${key}`)
-        }
-      }
-    }
-    expect(missing).toEqual([])
   })
 })

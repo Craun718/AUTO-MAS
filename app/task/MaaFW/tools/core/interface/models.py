@@ -191,7 +191,7 @@ class MaaFWTask(BaseModel):
 
 #: repeat_count 展开的上限（前端 ``maafwTaskInstance.ts`` 的
 #: ``MAAFW_MAX_TASK_REPEAT_COUNT`` 同值）。真实项目最多写到 10（MaaYuan）；每份都是
-#: 队列里一个独立实例，写成几万会把用户配置撑爆，超过的按上限展开并由加载器告警。
+#: 队列里一个独立实例，写成几万会把账号配置撑爆，超过的按上限展开并由加载器告警。
 MAX_TASK_REPEAT_COUNT = 99
 
 
@@ -565,6 +565,14 @@ class MaaFWPresetTask(BaseModel):
         return coerced
 
 
+class MaaFWPresetPretask(MaaFWPresetTask):
+    """预设里的一条前置任务设置（PI v2.10.3 ``preset.pretask[]``）。
+
+    ``name`` 对应顶层 ``pretask[].name``（``import`` 合并后），``enabled`` 缺省为 true，
+    ``option`` 的键与值类型同 ``preset.task[].option``，与预设任务同形。
+    """
+
+
 class MaaFWPreset(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -573,6 +581,23 @@ class MaaFWPreset(BaseModel):
     description: str | None = None
     icon: str | None = None
     task: list[MaaFWPresetTask] | None = None
+    # PI v2.10.3：声明了（哪怕是空数组）就按它设前置任务的勾选，未列出的不勾选；
+    # 没声明（None）时应用预设不动用户的前置任务。
+    pretask: list[MaaFWPresetPretask] | None = None
+
+    @field_validator("pretask", mode="before")
+    @classmethod
+    def drop_invalid_pretasks(cls, value: Any) -> Any:
+        # 宽松解析：这是新字段，写错一条不该让整份 interface 读不出来（告警由加载器写）。
+        # 不是数组按没声明处理；数组里不是对象、没有字符串 name 的条目丢掉。
+        if not isinstance(value, list):
+            return None
+        return [
+            item
+            for item in value
+            if isinstance(item, MaaFWPresetPretask)
+            or (isinstance(item, dict) and isinstance(item.get("name"), str))
+        ]
 
 
 class MaaFWInterface(BaseModel):

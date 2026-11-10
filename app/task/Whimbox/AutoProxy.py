@@ -20,13 +20,13 @@
 
 执行链（对齐 BetterGI 线）：
 1. ``check()``：安装哨兵三件 + 上游进程占用 + 今日次数/剩余天数；
-2. 运行前：强制归档 ``configs/config.json`` → 若接管配置，把用户覆盖集按当前
+2. 运行前：强制归档 ``configs/config.json`` → 若接管配置，把账号覆盖集按当前
    模板键集过滤后原子合并写入 → spawn 嵌入式 Python 无头一条龙；
 3. 运行中：``IRunEventFeed`` 盯当日日志，实时把步骤/账号进展推调度台，
    判定交给 ``IRunResultParser``（管理员致命 / 收尾行 + 完成行结果块头 /
    中止 / 早退 / 停滞超时）；
 4. 结束（final_task / on_crash 全覆盖）：停监控、清进程、还原运行前归档、
-   写历史、落用户状态、推通知（结果块原文透传 + 未完成原因原文）。
+   写历史、落账号状态、推通知（结果块原文透传 + 未完成原因原文）。
 
 成败判定全部取自上游结果面（日志收尾行与结果块），不自造判定信号；
 多账号循环归上游 ``change_account``，MAS 不做账号定向。重试也只救「没有上游结论」
@@ -41,11 +41,13 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
+import app.core.notify.formats.whimbox as _format_whimbox
 from app.config import ConfigCollection
-from app.core.history import aggregate_data, history_store
-from app.core.ws import Publisher, protocol
+from app.core import Notify, Publisher
+from app.core.history import aggregate_data
+from app.core.ws import protocol
 from app.models.config import WhimboxConfig, WhimboxUserConfig
-from app.models.notification_ports import LocalNotice
+from app.models.notification import LocalNotice
 from app.models.schema import HistoryAggregationItem, HistoryWrite, WSTaskNoticeData
 from app.models.task import LogRecord, ScriptItem, UserItem
 from app.task.base import ScriptAutoProxyBase
@@ -54,8 +56,7 @@ from app.task.proxy_helpers import (
     push_dispatch_log,
     read_config_base,
 )
-from app.utils import get_logger
-from app.utils.constants import UTC4
+from app.utils import UTC4, get_logger
 
 from .contracts import (
     IProcessLauncher,
@@ -67,7 +68,7 @@ from .contracts import (
 from .tools.feed import LoguruFileFeed, build_log_path_resolver
 from .tools.launcher import EmbeddedPythonLauncher, find_upstream_pids
 from .tools.marker import WhimboxMarkerParser, is_benign_marker
-from .tools.notify import build_statistics_payload
+from .tools.update import RECOVERY_HINT, pending_marker
 from .tools.upstream import WheelAssetsConfigSurface, parse_override_map
 
 logger = get_logger("奇想盒 自动代理")
@@ -113,7 +114,7 @@ def _should_retry(
 
 
 class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
-    """奇想盒自动代理任务（每用户一轮）。
+    """奇想盒自动代理任务（每账号一轮）。
 
     四边界经构造注入，默认实现就地兜底构造（L1 组合，零容器）；单测经构造
     参数注入假实现，不经过 manager。
@@ -146,7 +147,7 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         self.cur_user_config: WhimboxUserConfig = self.user_config[self.cur_user_uid]
         # base 来源三态（共享/独立/原生）：shared/independent=把面板值写入上游 config.json
         # （运行时物化）；原生来源=用上游原生配置、MAS 零写入——除非开启覆写层
-        # （快速配置，overlay：任务前物化面板覆盖集、结束还原，与家族「原生+开启」语义一致）
+        # （覆写常规配置，overlay：任务前物化面板覆盖集、结束还原，与家族「原生+开启」语义一致）
         self.config_base = read_config_base(self.cur_user_config)
         self.use_mas_config = self.config_base != CONFIG_BASE_NATIVE or bool(
             self.cur_user_config.Info.IfQuickConfig
@@ -188,14 +189,14 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         self._config_took_over = False
         # 实时进展已推送的行数（避免重复转述）
         self._dispatch_pushed_lines = 0
-        self._log_tail: str = ""
-        self._log_first_line: int = 1
         self._log_consumed_lines: int = 0
         self._use_incremental_log: bool = False
         # 进程静默退出看门狗（无日志行时事件流不会回调，靠轮询兜底）
         self._exit_watchdog_task: asyncio.Task | None = None
 
     async def check(self) -> str:
+        if pending_marker(self.root_path).exists():
+            return RECOVERY_HINT
         # 安装哨兵三件（分场景报错，覆盖首启未完成/弱网下载失败场景）
         install_error = self.config_surface.check_install()
         if install_error:
@@ -219,11 +220,11 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             self.script_config.Run.ProxyTimesLimit != 0
             and proxy_times >= self.script_config.Run.ProxyTimesLimit
         ):
-            self.cur_user_item.status = "跳过"
-            return "今日代理次数已达上限, 跳过该用户"
+            await self.cur_user_item.set_state(status="跳过")
+            return "今日代理次数已达上限, 跳过该账号"
         if self.cur_user_config.Info.RemainedDay == 0:
-            self.cur_user_item.status = "跳过"
-            return "用户剩余天数为 0, 跳过该用户"
+            await self.cur_user_item.set_state(status="跳过")
+            return "账号剩余天数为 0, 跳过该账号"
 
         return "Pass"
 
@@ -232,7 +233,7 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         self.user_start_time = datetime.now()
 
     def _takeover_config(self) -> None:
-        """快照 → 物化：接管配置时把用户覆盖集写入上游 config.json。
+        """快照 → 物化：接管配置时把账号覆盖集写入上游 config.json。
 
         归档无条件执行（运行前安全网）；物化与还原只在接管时——原生态未开
         覆写层时 MAS 零写入，上游运行期的自我迁移（合并默认键等）属其内部
@@ -272,10 +273,10 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             self.cur_user_config.Data.ProxyTimes = 0
             await self.cur_user_config.commit()
 
-        self.cur_user_item.status = "运行"
+        await self.cur_user_item.set_state(status="运行")
 
         self._takeover_config()
-        # 任务前脚本每用户一次，先于全部重试；后置脚本由收尾阶段成对执行
+        # 任务前脚本每账号一次，先于全部重试；后置脚本由收尾阶段成对执行
         await self.run_user_scripts_before()
 
         run_limit = int(self.script_config.Run.RunTimesLimit)
@@ -283,17 +284,15 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             if self.run_book:
                 break
             logger.info(
-                f"用户 {self.cur_user_item.name} - 尝试次数: {i + 1}/{run_limit}"
+                f"账号 {self.cur_user_item.name} - 尝试次数: {i + 1}/{run_limit}"
             )
-            self.cur_user_item.status = "运行"
+            await self.cur_user_item.set_state(status="运行")
             self.last_verdict_status = None
             log_start_time = datetime.now().astimezone()
-            self.cur_user_item.add_log_record(log_start_time, LogRecord())
+            await self.cur_user_item.add_log_record(log_start_time, LogRecord())
             self.cur_user_log = self.cur_user_item.log_record[log_start_time]
-            self.script_info.log = ""
+            await self.script_info.set_log("")
             self._dispatch_pushed_lines = 0
-            self._log_tail = ""
-            self._log_first_line = 1
             self._log_consumed_lines = 0
             self._use_incremental_log = False
             if self._incremental_parser is not None:
@@ -316,22 +315,24 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
 
             if self.cur_user_log.status == "Success!":
                 self.run_book = True
-                self.script_info.log = (
+                await self.script_info.set_log(
                     "检测到奇想盒已完成一条龙序列\n正在等待奇想盒自行退出"
                 )
                 await asyncio.sleep(3)
                 break
 
             logger.warning(
-                f"用户 {self.cur_user_item.name} - 奇想盒代理异常: {self.cur_user_log.status}"
+                f"账号 {self.cur_user_item.name} - 奇想盒代理异常: {self.cur_user_log.status}"
             )
-            self.script_info.log = f"{self.cur_user_log.status}\n正在中止相关程序"
+            await self.script_info.set_log(
+                f"{self.cur_user_log.status}\n正在中止相关程序"
+            )
             await self.launcher.terminate()
             try:
-                await self.task_info.local_notifier.send_notice(
+                await Notify.send_notice(
                     LocalNotice(
                         title="奇想盒自动代理出现异常！",
-                        message=f"用户 {self.cur_user_item.name} 的自动代理出现一次异常",
+                        message=f"账号 {self.cur_user_item.name} 的自动代理出现一次异常",
                         ticker=f"{self.cur_user_item.name}的自动代理出现异常",
                         duration_seconds=3,
                     )
@@ -347,18 +348,20 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             if not _should_retry(
                 self.last_verdict_status, same_reason_as_last=same_reason
             ):
-                self.script_info.log += (
+                await self.script_info.append_log(
                     f"\n{reason}\n不再自动重试（同一失败原因已连续出现）"
                     "\n请按提示处理后重新运行"
                 )
                 logger.warning(
-                    f"用户 {self.cur_user_item.name} - 判定 {self.last_verdict_status}"
+                    f"账号 {self.cur_user_item.name} - 判定 {self.last_verdict_status}"
                     f"（{reason}），跳过自动重试"
                 )
                 break
 
             if i + 1 < run_limit:
-                self.script_info.log += f"\n将在稍后重试 ({i + 1}/{run_limit})"
+                await self.script_info.append_log(
+                    f"\n将在稍后重试 ({i + 1}/{run_limit})"
+                )
                 await asyncio.sleep(10)
 
     async def _exit_watchdog(self) -> None:
@@ -410,13 +413,11 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         if event.log_delta is None:
             # 旧 feed 在首个事件前已暴露整批历史，保留其预读和全文判定契约。
             log = self.feed.log_text
-            self.cur_user_log.content = log.splitlines(keepends=True)
-            self._log_first_line = log[:-4000].count("\n") + 1
-            self._log_tail = log[-4000:]
+            await self.cur_user_log.set_state(content=log.splitlines(keepends=True))
             if isinstance(self.feed, LoguruFileFeed):
                 self._log_consumed_lines = self.feed.revision
             if self._incremental_parser is not None:
-                # 快照与增量切换时，短尾缓存也须对应完整快照。
+                # 快照与增量切换时，marker 缓存也须对应完整快照。
                 self._incremental_parser.reset()
                 self._incremental_parser.feed(log)
         else:
@@ -426,8 +427,8 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         if delta:
             # 先确认历史消费，再推实时进展；推送抛错不会重复历史和 marker。
             self._append_log_delta(delta, log_offset=event.log_offset)
-        self.script_info.log_first_line = self._log_first_line
-        self.script_info.log = self._log_tail
+
+        await self.script_info.set_log("".join(self.cur_user_log.content))
 
         # 实时进展：步骤进入/异常/账号切换行的消息段转述到调度台（只推一次）。
         # loguru 行 = 「时间 | 级别 | 模块 - 消息」，emoji 前缀在消息段而非行首；
@@ -464,7 +465,7 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         await self._evaluate_and_release()
 
     def _append_log_delta(self, delta: tuple[str, ...], *, log_offset: int) -> None:
-        """追加尚未消费的行，同时维护历史、展示尾部和 marker 缓存。"""
+        """追加尚未消费的完整日志行，同时维护历史和 marker 缓存。"""
 
         assert self.cur_user_log is not None
 
@@ -472,9 +473,6 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
         text = "".join(delta)
         if self._incremental_parser is not None:
             self._incremental_parser.feed(text)
-        tail = self._log_tail + text
-        self._log_first_line += tail[:-4000].count("\n")
-        self._log_tail = tail[-4000:]
 
         # readlines 可能返回尚未换行的末段；只合并该段，保留全文 splitlines 语义。
         content = self.cur_user_log.content
@@ -537,17 +535,17 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             )
 
         if verdict.status == "running":
-            self.cur_user_log.status = "奇想盒正常运行中"
+            await self.cur_user_log.set_state(status="奇想盒正常运行中")
             return
 
         self.last_verdict_status = verdict.status
         if verdict.status == "success":
-            self.cur_user_log.status = "Success!"
-            self.cur_user_item.status = "完成"
+            await self.cur_user_log.set_state(status="Success!")
+            await self.cur_user_item.set_state(status="完成")
             self.result_block = verdict.result_block
         else:
-            self.cur_user_log.status = verdict.message
-            self.cur_user_item.status = "异常"
+            await self.cur_user_log.set_state(status=verdict.message)
+            await self.cur_user_item.set_state(status="异常")
 
         logger.info(f"奇想盒任务结果: {self.cur_user_log.status}, 释放日志等待")
         self.wait_event.set()
@@ -563,7 +561,7 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                 await self.feed.stop()
 
     async def final_task(self):
-        self.task_info.begin_user_history_capture(
+        self.history.begin_user_history_capture(
             self.script_info,
             self.cur_user_item,
             failed=bool(self.cur_user_item.log_record)
@@ -588,7 +586,7 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                 and log_item is self.cur_user_log
                 and log_item.status == "未开始监看日志"
             ):
-                log_item.status = "任务被用户手动中止"
+                await log_item.set_state(status="任务被用户手动中止")
 
             was_cancelled = (
                 self.stopped_manually
@@ -596,9 +594,9 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                 and log_item.status == "任务被用户手动中止"
             )
             if len(log_item.content) == 0:
-                log_item.content = ["未捕获到任何日志内容"]
+                await log_item.set_state(content=["未捕获到任何日志内容"])
                 if not was_cancelled:
-                    log_item.status = "未捕获到日志"
+                    await log_item.set_state(status="未捕获到日志")
 
             history_records.append(
                 HistoryWrite(
@@ -618,38 +616,12 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             )
 
         if history_records:
-            try:
-                attachments = await self.task_info.collect_user_history_attachments(
-                    self.script_info, self.cur_user_item
-                )
-                history_records[-1].attachments.extend(attachments)
-            except Exception:
-                logger.opt(exception=True).warning(
-                    "收集用户历史附件失败，继续保存日志与执行结果"
-                )
-            try:
-                for record in history_records:
-                    try:
-                        await history_store.record(record)
-                    except Exception as error:
-                        logger.opt(exception=True).warning(f"保存历史失败：{error}")
-                        try:
-                            await Publisher.send(
-                                id=self.task_info.task_id,
-                                type=protocol.TASK_NOTICE,
-                                data=WSTaskNoticeData(
-                                    level="warning",
-                                    message=f"历史记录保存失败：{error}",
-                                ),
-                            )
-                        except Exception:
-                            logger.opt(exception=True).warning(
-                                "发送历史保存失败提示时出现异常"
-                            )
-            finally:
-                await self.task_info.discard_user_history_capture(
-                    self.script_info, self.cur_user_item
-                )
+            await self.history.save_user_history(
+                history_records,
+                script=self.script_info,
+                user=self.cur_user_item,
+                log_warning=logger.opt(exception=True).warning,
+            )
 
         if history_records:
             try:
@@ -676,8 +648,8 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                     "一条龙任务已完成" if self.run_book else self.cur_user_item.result
                 )
                 success_symbol = "√" if self.run_book else "X"
-                await self.task_info.notifications.push_statistics_report(
-                    payload=build_statistics_payload(
+                await Notify.push_statistics_report(
+                    payload=_format_whimbox.build_statistics_payload(
                         title=f"{datetime.now().strftime('%m-%d')} |{success_symbol}|  {self.cur_user_item.name} 的奇想盒自动代理统计报告",
                         message=statistics,
                     ),
@@ -687,9 +659,9 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                 )
             except Exception as e:
                 # 失败不再静默：既记 ERROR 日志，也推到调度台实时日志
-                await push_dispatch_log(self.script_info, f"推送用户统计通知失败: {e}")
+                await push_dispatch_log(self.script_info, f"推送账号统计通知失败: {e}")
                 logger.opt(exception=True).error(
-                    f"推送奇想盒用户统计通知时出现异常: {e}"
+                    f"推送奇想盒账号统计通知时出现异常: {e}"
                 )
 
     async def _persist_user_run_result(self) -> None:
@@ -711,18 +683,18 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
             await self.cur_user_config.commit()
             self.cur_user_config.Data.LastProxyStatus = "成功"
             await self.cur_user_config.commit()
-            self.cur_user_item.status = "完成"
-            logger.success(f"用户 {self.cur_user_uid} 的奇想盒自动代理任务已完成")
+            await self.cur_user_item.set_state(status="完成")
+            logger.success(f"账号 {self.cur_user_uid} 的奇想盒自动代理任务已完成")
         else:
             self.cur_user_config.Data.LastProxyStatus = "失败"
             await self.cur_user_config.commit()
             if self.cur_user_item.status != "完成":
-                self.cur_user_item.status = "异常"
+                await self.cur_user_item.set_state(status="异常")
 
     async def on_crash(self, e: Exception):
-        self.cur_user_item.status = "异常"
+        await self.cur_user_item.set_state(status="异常")
         if self.cur_user_log is not None:
-            self.cur_user_log.status = f"奇想盒运行异常: {e}"
+            await self.cur_user_log.set_state(status=f"奇想盒运行异常: {e}")
         logger.opt(exception=True).warning(f"奇想盒自动代理任务出现异常: {e}")
         if self.wait_event is not None:
             self.wait_event.set()
@@ -754,10 +726,10 @@ class AutoProxyTask(ScriptAutoProxyBase[WhimboxConfig, WhimboxUserConfig]):
                 and self.cur_user_log.status
                 and self.cur_user_log.status != "Success!"
             ):
-                await self.task_info.local_notifier.send_notice(
+                await Notify.send_notice(
                     LocalNotice(
                         title="奇想盒运行异常",
-                        message=f"用户 {self.cur_user_item.name}：{self.cur_user_log.status}",
+                        message=f"账号 {self.cur_user_item.name}：{self.cur_user_log.status}",
                         ticker="异常",
                         duration_seconds=3,
                     )

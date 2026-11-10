@@ -35,10 +35,10 @@ from pydantic import (
 )
 
 import app.models.config as _config_models
-from app.api.ws_command import ws_command
+from app.config.errors import ConfigAggregateError
 from app.config.wire import ConfigInput, ConfigPayload
-from app.core import Config
-from app.core.config import QueueItemNotFoundError, QueueNotFoundError
+from app.core import Commands, Config
+from app.core.config.manager import QueueItemNotFoundError, QueueNotFoundError
 from app.models.schema import OutBase
 from app.utils import get_logger
 
@@ -162,7 +162,7 @@ router = APIRouter(prefix="/api/queue", tags=["调度队列管理"])
 logger = get_logger("调度队列 API")
 
 
-@ws_command("queue.add")
+@Commands.register("queue.add")
 @router.post(
     "/add",
     tags=["Add"],
@@ -187,7 +187,7 @@ async def add_queue() -> QueueCreateOut:
     return QueueCreateOut(queueId=str(uid), data=data)
 
 
-@ws_command("queue.get", params=QueueGetIn)
+@Commands.register("queue.get", params=QueueGetIn)
 @router.post(
     "/get",
     tags=["Get"],
@@ -289,7 +289,12 @@ async def get_time_set(time: TimeSetGetIn = Body(...)) -> TimeSetGetOut:
 )
 async def add_time_set(time: QueueSetInBase = Body(...)) -> TimeSetCreateOut:
 
-    uid, config = await Config.add_time_set(time.queueId)
+    try:
+        uid, config = await Config.add_time_set(time.queueId)
+    except (ValueError, ConfigAggregateError) as error:
+        return TimeSetCreateOut(
+            code=409, status="error", message=str(error), timeSetId="", data=TimeSet()
+        )
     data = TimeSet(**config.model_dump(context={"audience": "api"}))
     return TimeSetCreateOut(timeSetId=str(uid), data=data)
 
@@ -307,6 +312,8 @@ async def update_time_set(time: TimeSetUpdateIn = Body(...)) -> OutBase:
         await Config.update_time_set(
             time.queueId, time.timeSetId, time.data.model_dump(exclude_unset=True)
         )
+    except (ValueError, ConfigAggregateError) as error:
+        return OutBase(code=409, status="error", message=str(error))
     except Exception as e:
         logger.opt(exception=True).warning(
             f"update_time_set失败: {type(e).__name__}: {e}"
@@ -328,6 +335,8 @@ async def delete_time_set(time: TimeSetDeleteIn = Body(...)) -> OutBase:
 
     try:
         await Config.del_time_set(time.queueId, time.timeSetId)
+    except (ValueError, ConfigAggregateError) as error:
+        return OutBase(code=409, status="error", message=str(error))
     except Exception as e:
         logger.opt(exception=True).warning(
             f"delete_time_set失败: {type(e).__name__}: {e}"
@@ -349,6 +358,8 @@ async def reorder_time_set(time: TimeSetReorderIn = Body(...)) -> OutBase:
 
     try:
         await Config.reorder_time_set(time.queueId, time.indexList)
+    except (ValueError, ConfigAggregateError) as error:
+        return OutBase(code=409, status="error", message=str(error))
     except Exception as e:
         logger.opt(exception=True).warning(
             f"reorder_time_set失败: {type(e).__name__}: {e}"

@@ -54,11 +54,10 @@ import numpy as np
 import psutil
 from PIL import Image
 
-from app.tools.error_screenshot import save_error_screenshot
-from app.tools.ocr import Box, OCRItem, ocr_image
-from app.utils import get_logger
-from app.utils.platform import IS_WINDOWS
-from app.utils.platform.display import per_monitor_dpi as _per_monitor_dpi
+from app.tools import error_screenshot as _tool_error_screenshot
+from app.tools import ocr as _tool_ocr
+from app.utils import IS_WINDOWS, get_logger
+from app.utils import display as _utils_display
 
 if IS_WINDOWS:
     # pyautogui 与 pywin32 仅 Windows 可用（无图形会话导入即失败），随入口的
@@ -87,6 +86,8 @@ _AUTOPLAY_PROGRESS_SECONDS = 15.0
 # 截图基准分辨率（16:9），OCR 与点击均在此坐标空间计算后再映射回真实窗口
 _FRAME_WIDTH = 1920
 _FRAME_HEIGHT = 1080
+# 主按钮位于右下角；左侧新闻可能含「更新」等文字。
+_ACTION_ROI = (1240, 820, 1920, 1080)
 
 # 首次找到按钮的等待；点击「开始游戏」后等游戏起窗；点「更新」后等更新完成
 _FIND_BUTTON_TIMEOUT = 120
@@ -148,7 +149,9 @@ def _window_area(hwnd: int) -> int:
         return 0
 
 
-def _find_process_hwnd(process_name: str) -> int | None:
+def _find_process_hwnd(
+    process_name: str, *, exe_path: Path | None = None
+) -> int | None:
     """按所属进程名找最大可见窗口；不存在返回 None（区别于切号的必存抛错）。"""
     candidates: list[int] = []
 
@@ -159,7 +162,18 @@ def _find_process_hwnd(process_name: str) -> int | None:
         except Exception:
             return True
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        if pid and _process_name(pid) == process_name:
+        name = _process_name(pid) if pid else None
+        if name is not None and name.casefold() == process_name.casefold():
+            if exe_path is not None:
+                try:
+                    if Path(psutil.Process(pid).exe()) != exe_path:
+                        return True
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess,
+                ):
+                    return True
             candidates.append(hwnd)
         return True
 
@@ -169,6 +183,25 @@ def _find_process_hwnd(process_name: str) -> int | None:
 
 def _find_game_hwnd() -> int | None:
     return _find_process_hwnd(_GAME_PROCESS)
+
+
+def launcher_process_paths(launcher_path: Path) -> tuple[Path, ...]:
+    """返回所选安装内可能承载启动器窗口的程序路径。"""
+    if launcher_path.name.casefold() == "ntegloballauncher.exe":
+        window_dir = launcher_path.parent
+        if window_dir.name.casefold() != "nteglobal":
+            window_dir = window_dir / "NTEGlobal"
+        return (launcher_path, window_dir / "NTEGlobalGame.exe")
+    if launcher_path.name.casefold() in {name.casefold() for name in LAUNCHER_EXES}:
+        return (
+            launcher_path,
+            *(
+                launcher_path.parent / name
+                for name in LAUNCHER_EXES
+                if name.casefold() != launcher_path.name.casefold()
+            ),
+        )
+    return (launcher_path,)
 
 
 def _wait_launcher_hwnd(
@@ -181,12 +214,11 @@ def _wait_launcher_hwnd(
     """
     deadline = time.monotonic() + (timeout or _LAUNCHER_WINDOW_TIMEOUT)
     while True:
-        hwnd = _find_process_hwnd(launcher_path.name)
-        if hwnd is None:
-            for exe in LAUNCHER_EXES:
-                hwnd = _find_process_hwnd(exe)
-                if hwnd is not None:
-                    break
+        hwnd = None
+        for path in launcher_process_paths(launcher_path):
+            hwnd = _find_process_hwnd(path.name, exe_path=path)
+            if hwnd is not None:
+                break
         if hwnd is not None or time.monotonic() >= deadline:
             return hwnd
         time.sleep(2)
@@ -240,7 +272,7 @@ def _client_size(hwnd: int) -> tuple[int, int]:
 
 
 def _capture_window_image(hwnd: int, *, activate: bool = True) -> Image.Image:
-    with _per_monitor_dpi():
+    with _utils_display.per_monitor_dpi():
         if activate:
             _activate_window(hwnd)
         width, height = _client_size(hwnd)
@@ -265,15 +297,15 @@ def _capture_window(hwnd: int, *, activate: bool = True) -> np.ndarray:
     return cv2.cvtColor(np.asarray(screenshot), cv2.COLOR_RGB2BGR)
 
 
-def _read_texts(hwnd: int) -> list[OCRItem]:
-    return ocr_image(_capture_window(hwnd, activate=False))
+def _read_texts(hwnd: int) -> list[_tool_ocr.OCRItem]:
+    return _tool_ocr.ocr_image(_capture_window(hwnd, activate=False))
 
 
 def _click_box(
-    hwnd: int, box: Box, *, activate: bool = False, after_sleep: float = 0.3
+    hwnd: int, box: _tool_ocr.Box, *, activate: bool = False, after_sleep: float = 0.3
 ) -> None:
     """点击 1080p 坐标空间中的一个文字框中心。"""
-    with _per_monitor_dpi():
+    with _utils_display.per_monitor_dpi():
         if activate:
             _activate_window(hwnd)
         width, height = _client_size(hwnd)
@@ -282,24 +314,36 @@ def _click_box(
         client_y = round((y + box_height / 2) * height / _FRAME_HEIGHT)
         screen_x, screen_y = win32gui.ClientToScreen(hwnd, (client_x, client_y))
 
-    original_position = pyautogui.position()
-    try:
-        pyautogui.moveTo(screen_x, screen_y)
-        time.sleep(0.3)
-        pyautogui.click()
-        time.sleep(after_sleep)
-    finally:
-        pyautogui.moveTo(*original_position)
+        original_position = pyautogui.position()
+        try:
+            pyautogui.moveTo(screen_x, screen_y)
+            time.sleep(0.3)
+            pyautogui.click()
+            time.sleep(after_sleep)
+        finally:
+            pyautogui.moveTo(*original_position)
 
 
 # ── OCR 文本判定辅助 ─────────────────────────────────────────────────────
 
 
-def _find_text(items: list[OCRItem], keywords: tuple[str, ...]) -> Box | None:
+def _find_text(
+    items: list[_tool_ocr.OCRItem], keywords: tuple[str, ...]
+) -> _tool_ocr.Box | None:
     for text, box in items:
         if any(keyword in text for keyword in keywords):
             return box
     return None
+
+
+def _action_items(items: list[_tool_ocr.OCRItem]) -> list[_tool_ocr.OCRItem]:
+    """只保留文字框中心在启动器主按钮区域内的识别结果。"""
+    left, top, right, bottom = _ACTION_ROI
+    return [
+        (text, (x, y, width, height))
+        for text, (x, y, width, height) in items
+        if left <= x + width / 2 <= right and top <= y + height / 2 <= bottom
+    ]
 
 
 # ── 游戏画面维护检测（公告通道的兜底）────────────────────────────────────
@@ -321,7 +365,7 @@ def _capture_game_window_frame(hwnd: int) -> np.ndarray | None:
     抓取失败（独占全屏等）返回 None，由调用方按未命中放行。
     """
     try:
-        with _per_monitor_dpi():
+        with _utils_display.per_monitor_dpi():
             width, height = _client_size(hwnd)
             if width <= 0 or height <= 0:
                 return None
@@ -387,13 +431,13 @@ def detect_game_maintenance_text() -> str | None:
     frame = _capture_game_window_frame(hwnd)
     if frame is None:
         return None
-    for text, _ in ocr_image(frame):
+    for text, _ in _tool_ocr.ocr_image(frame):
         if any(needle in text for needle in _GAME_MAINTENANCE_TEXTS):
             return text
     return None
 
 
-def _download_progress_texts(items: list[OCRItem]) -> tuple[str, ...]:
+def _download_progress_texts(items: list[_tool_ocr.OCRItem]) -> tuple[str, ...]:
     """取百分比/体积/速度文本并剥离计时，供下载进度签名使用。
 
     启动器常把剩余时间倒计时和百分比放在同一行；只包含「剩余时间」及
@@ -447,7 +491,7 @@ def _save_error_screenshot(launcher_hwnd: int | None) -> None:
         target = launcher_hwnd if launcher_hwnd is not None else _find_game_hwnd()
         if target is None:
             return
-        save_error_screenshot(
+        _tool_error_screenshot.save_error_screenshot(
             _capture_window_image(target, activate=False),
             "oknte-launcher-start",
             "launcher-error",
@@ -714,8 +758,9 @@ def start_game_via_launcher(
             # 不重置停滞计时与 went_busy，见上）
             busy_since = None
 
-            start_box = _find_text(items, ("开始游戏",))
-            update_box = None if start_box else _find_text(items, ("更新",))
+            action_items = _action_items(items)
+            start_box = _find_text(action_items, ("开始游戏",))
+            update_box = None if start_box else _find_text(action_items, ("更新",))
             if update_clicked and start_box is not None:
                 # 「开始游戏」已取代「更新」：停止补点，进入启动流程。
                 start_button_gone = True

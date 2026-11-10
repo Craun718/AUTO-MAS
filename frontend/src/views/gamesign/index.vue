@@ -92,11 +92,19 @@ const { updateStatus, startStatusPolling, stopStatusPolling } = useToolsStatusPo
     if (data.GameSign?.Status) {
       toolsConfig.GameSign!.Status = data.GameSign.Status
     }
+    // 「上次签到」是只读展示字段，必须跟随轮询刷新：手动签到或凭据变更后
+    // 后端会重写甚至重置该日期，只在挂载时读一次会一直显示旧值。
+    if (data.GameSign?.LastSignDate) {
+      toolsConfig.GameSign!.LastSignDate = data.GameSign.LastSignDate
+      if (editingConfig.GameSign) {
+        editingConfig.GameSign.LastSignDate = data.GameSign.LastSignDate
+      }
+    }
     syncGameSignResult(data.GameSign?.Result)
   },
   isActive: () => toolsConfig.GameSign?.Enabled === true,
   enabled: () => activeTab.value === 'sign',
-  invalidMessage: () => t('gamesign.statusInvalid'),
+  invalidMessage: () => t('core.gamesign.statusInvalid'),
   logger,
 })
 
@@ -198,11 +206,11 @@ onUnmounted(() => {
 <template>
   <div class="gamesign-container">
     <div class="gamesign-header">
-      <h1 class="page-title">{{ t('gamesign.title') }}</h1>
+      <h1 class="page-title">{{ t('core.gamesign.title') }}</h1>
     </div>
     <div class="gamesign-content">
       <a-tabs :active-key="activeTab" type="card" class="community-tabs" @change="handleTabChange">
-        <a-tab-pane key="sign" :tab="t('gamesign.nav.sign')">
+        <a-tab-pane key="sign" :tab="t('core.gamesign.nav.sign')">
           <TabGameSign
             v-if="editingConfig.GameSign"
             :config="editingConfig.GameSign"
@@ -211,7 +219,7 @@ onUnmounted(() => {
             :on-refresh-config="refreshGameSignConfig"
           />
         </a-tab-pane>
-        <a-tab-pane v-if="activityEnabled" key="activity" :tab="t('gamesign.nav.activity')">
+        <a-tab-pane v-if="activityEnabled" key="activity" :tab="t('core.gamesign.nav.activity')">
           <CommunityActivityView />
         </a-tab-pane>
       </a-tabs>

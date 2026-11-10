@@ -4,11 +4,23 @@ Electron 主进程按 Aptabase 的单事件协议向
 `https://telemetry.auto-mas.top/api/v0/event` 发送数据。App Key 是公开的客户端写入标识，
 不包含管理或查询凭据。Vue 通过受限 preload / IPC 交给主进程，不初始化 Web 或 Electron SDK。
 
+采集环境统一由 Electron 打包状态决定，并在页面执行前通过 preload 传入 Vue。源码运行禁报，
+打包运行仍遵守用户遥测开关；Runtime 启动模式与宿主的 `NODE_ENV` 不改变应用环境。
+后端仅在显式收到 `AUTO_MAS_ENV=production` 时启用生产行为，不再依赖 `.env` 文件。
+
 后续新增或修改可观察业务流程时，按 [mas-telemetry Skill](../../../.agents/skills/mas-telemetry/SKILL.md)
 主动复用或补齐埋点。首页活动只统计实际开始的新加载批次，busy 跳过不复用旧结果；
 OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固定脚本类型，标识不进入事件属性。
 
+桌面启动由主进程提前编排；`backend_start_finished` 和 Runtime 阶段事件仍由原服务确认结果，窗口接入已有启动任务不重复上报。完整初始化结果仍在界面词表与应用入口就绪后记录。
+
+初始化恢复继续复用 `initialization_recovery_selected` 与命令结果事件。镜像由 Runtime 自动选择，新客户端不再产生手选镜像动作，`mirror_kind` 固定为 `default`；旧动作枚举仅为历史口径保留。设置页不再提供后端运行方式选择，不新增采集。
+
+日常启动缺失 Runtime 时转入运行环境失败页，补装复用完整初始化的 Runtime 对齐与 bootstrap。恢复选择仍记录 `retry`，补装和命令结果由原有主进程阶段事件确认；转入完整准备后 `flow_kind` 为 `update`，不把下载完成视为应用初始化成功。
+
 ## 当前采集范围
+
+定时唤醒复用 `app_started.launch_kind=scheduled_wakeup` 区分启动来源，复用设置保存事件记录开关变更。两者分别表示进入 ready 和配置保存，不代表硬件唤醒成功；后台计划任务对账不额外采集。
 
 | 事件 | 含义 | 自定义字段 | 频率 |
 | --- | --- | --- | --- |
@@ -16,13 +28,14 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `renderer_ready` | 主窗口完成 Vue 挂载 | `duration_bucket`、`visibility` | 每进程最多一次 |
 | `backend_start_finished` | 串行启动作业的真实结果 | `outcome`、`runtime_mode`、耗时桶 | 合并的启动请求不重复 |
 | `initialization_decided` | 直接进入、完整初始化或强制更新的启动决策 | `decision`、`runtime_mode`、耗时桶 | 每进程最多一次 |
-| `initialization_stage_finished` | Runtime 实际命令及旧安装阶段的返回结果 | `stage`、`runtime_mode`、`outcome`、`known_code`、`failed_stage`、耗时桶 | 每次实际执行一次，不按进度帧统计 |
+| `initialization_stage_finished_v2` | Runtime 实际命令的返回结果 | `stage`、`runtime_mode`、`outcome`、`known_code`、`failed_stage`、耗时桶 | 每次实际执行一次，不按进度帧统计 |
 | `initialization_recovery_selected` | 初始化失败后的恢复动作 | `action`、`stage`、`mirror_kind`、耗时桶 | 每次用户选择；后续结果另计 |
-| `initialization_finished` | 初始化尝试的整体结局 | `flow_kind`、`runtime_mode`、`outcome`、`failed_stage`、耗时桶 | 每次尝试一次 |
+| `initialization_finished_v2` | 初始化尝试的整体结局（含业务词表就绪） | `flow_kind`、`runtime_mode`、`outcome`、`failed_stage`、耗时桶 | 每次尝试一次 |
 | `screen_view` | 白名单业务页面导航成功 | `screen`、`script_type`、`entry_source` | 相邻同类页面去重 |
+| `mcp_retry_requested` | MCP 手动重新加载请求的受理结果 | `outcome`、耗时桶 | 每次实际请求一次；受理不等于加载完成 |
 | `script_create_finished` | 新建、模板导入、复制、项目复用 | `create_kind`、`script_type`、`outcome`、耗时桶 | 每次创建流程一次 |
 | `user_create_finished` | 用户创建接口结果 | `script_type`、`outcome`、耗时桶 | 在音效、默认名和导航之前 |
-| `config_write_finished` | 脚本、用户、设置的共享写入结果 | `owner_kind`、`section_kind`、`script_type`、`outcome`、耗时桶、`sample_rate` | 实际写入作业；成功固定 1/10 采样 |
+| `config_write_finished` | 脚本、用户、设置的共享写入结果 | `owner_kind`、`section_kind`、`script_type`、`outcome`、耗时桶、`sample_rate` | 实际写入作业；成功独立随机 1/10 采样 |
 | `task_start_result` | 启动请求受理或失败 | `source`、`mode`、`target_kind`、`outcome`、耗时桶 | 每次实际请求一次 |
 | `task_observed_finished` | 常驻订阅收到已观察任务的完成消息 | `mode`、`script_type`、`outcome`、耗时桶 | 创建、完成都收到的样本 |
 | `task_stop_result` | 共享单任务停止请求的受理结果 | `source`、`mode`、`request_outcome`、耗时桶 | 每次实际请求 |
@@ -31,7 +44,7 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `queue_schedule_changed` | 定时、循环及启动调度设置 | `schedule_kind`、`action`、`outcome`、耗时桶 | 实际写入结果，不记录日期时刻 |
 | `plan_manage_finished` | 计划基础记录创建、重命名、删除与排序 | `action`、`plan_type`、`count_bucket`、`outcome`、耗时桶 | 每次实际管理请求 |
 | `script_run_started` | 自动代理进入一次脚本执行流程 | `mode`、`script_type` | 顺序队列逐项、循环队列逐轮 |
-| `script_run_finished` | 本窗口观察到该次脚本执行结局 | `mode`、`script_type`、`outcome`、耗时桶 | 开始、结束都收到的样本 |
+| `script_run_finished` | 本窗口观察到该次脚本执行结局 | `mode`、`script_type`、`outcome`、`partial_failure`、耗时桶 | 开始、结束都收到的样本 |
 | `native_config_action_finished` | 原生配置打开、查看、保存/关闭请求及丢弃通知 | `script_type`、`operation`、`outcome`、耗时桶 | 每次实际请求；重复丢弃帧去重 |
 | `config_restore_finished` | MAS/原生备份恢复与强制确认结果 | `script_type`、`target_kind`、`forced`、`outcome`、耗时桶 | 每次实际恢复请求 |
 | `community_login_finished` | 米游社、森空岛扫码会话的终态 | `provider`、`stage`、`outcome`、耗时桶 | 每次生成尝试一个终态，不逐次轮询 |
@@ -46,7 +59,13 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `update_install_requested` | 立即或稍后安装的选择 | `choice`、`request_outcome`、耗时桶 | 稍后不发安装请求；受理不代表安装器已启动 |
 | `connection_incident_finished` | 非计划断线的一次恢复事故 | `outcome`、`recovery_kind`、`reason_kind`、耗时桶 | 多轮重连归并为一次 |
 
+首页首帧后的 MCP 自动放行只用于内部启动协调，不单独采集；`renderer_ready` 仍表示 Vue 挂载，
+不改为首页首帧口径。首帧性能标记仅在开发构建中启用，不上传。
+只连接外部后端时不产生后端启动或安装事件，启动与初始化统计的 `runtime_mode` 记为
+`unknown`；断线和系统唤醒恢复沿用现有事件，仅按实际重连结果记录。
+
 完整 84 项入口、共享事件、结果边界及验证限制见 [场景覆盖台账](./analyticsCoverage.md)。
+托盘菜单的显式保存复用 `config_write_finished`，由主进程确认配置写入结果；菜单文本、任务标识、草稿编辑及取消均不采集。
 新增事件的字段固定枚举共用 [analyticsFeaturePolicy.ts](./analyticsFeaturePolicy.ts)，调用类型和主进程验证均从该声明派生。
 
 | 新增事件族 | 含义 | 固定属性（另含 outcome/耗时桶） |
@@ -54,10 +73,11 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `backend_restart_finished` | 主动更新和故障重启能否恢复 | `reason_kind` |
 | `runtime_alignment_finished` | Runtime 升级、校验、回退是否完成 | `operation`、`release_channel` |
 | `backend_update_finished` | 后端热更新完成或停在什么阶段 | `trigger_kind`、`phase` |
-| `renderer_recovery_decided` | 白屏、崩溃后自动恢复或放弃的比例 | `reason_kind`、`recovery_action`、`count_bucket` |
+| `renderer_recovery_decided` | 渲染进程异常退出后选择重载或放弃（仅决策） | `reason_kind`、`recovery_action`、`count_bucket` |
+| `renderer_recovery_finished` | 每次重载的实际观察结果 | `reason_kind`、`result_kind`、`count_bucket` |
 | `renderer_responsiveness_changed` | 卡死后能否恢复响应 | `state` |
-| `app_close_finished` | 正常收尾、用户取消、强制关闭占比 | `close_kind` |
-| `tray_action_requested` | 托盘入口是否有实际使用 | `action_kind` |
+| `app_close_finished` | 正常退出收尾、用户取消、强制退出占比（不含托盘隐藏） | `close_kind` |
+| `tray_action_requested` | 显示、隐藏、启动任务、停止全部任务和退出等托盘入口是否有实际使用 | `action_kind` |
 | `stop_all_requested` | 紧急停止入口的需求 | `source` |
 | `virtual_display_action_finished` | 虚拟屏检查、拆除、用户选择的效果 | `action` |
 | `virtual_display_prompt_answered` | 显示器恢复后用户怎样处理提示 | `choice` |
@@ -76,7 +96,7 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `game_sign_requested` | 手动签到的使用与被占用拒绝 | `trigger_kind` |
 | `community_account_manage_finished` | 签到账号创建、启停、删除 | `action` |
 | `community_activity_requested` | 社区活动工具是否有需求 | `operation_kind` |
-| `settings_change_finished` | 设置修改成功率及主要功能采用情况 | `setting_key`、`value_kind`、`setting_kind` |
+| `settings_change_finished` | 设置修改成功率及主要功能采用情况 | `setting_key`、`value_kind`、`setting_kind`；包含关闭应用二次确认开关及设置页布局偏好 |
 | `appearance_preference_changed` | 主题、语言、低性能模式需求 | `preference_kind`、`preset_value` |
 | `appearance_package_finished` | 本地外观导入、启用、删除是否顺利 | `package_kind`、`action` |
 | `appearance_store_install_finished` | 主题商店发现到安装的转化 | `category_kind` |
@@ -84,12 +104,17 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 | `mascot_preference_changed` | 桌宠采用率和性能档位选择 | `action`、`fps_preset` |
 | `home_activity_load_finished` | 首页活动信息在哪类来源不可用 | `trigger_kind`、`source_kind`、`cache_kind` |
 | `home_layout_changed` | 首页布局与快速任务入口的使用 | `action`、`layout_preset` |
+| `taskboard_marking_finished` | 每周任务选择与打卡、版本标记能否保存 | `target_kind`、`action`、`count_bucket` |
 | `history_query_finished` | 历史检索能否帮助定位运行结果 | `filter_kind`、`count_bucket` |
-| `diagnostic_export_finished` | 问题包和普通日志能否导出 | `bundle_kind`、`script_type`、`incomplete` |
+| `diagnostic_export_finished` | 问题包和普通日志能否导出；MaaEnd 已有自动归档时能否打开保存目录 | `bundle_kind`、`script_type`、`incomplete` |
 | `data_backup_export_finished` | 用户能否成功备份 MAS 数据 | 无 |
 | `replay_tool_finished` | 失败录屏连接、手动保存、回放的使用 | `action` |
 | `help_link_requested` | 哪些功能需要文档帮助 | `link_kind`、`entry_source` |
 | `adapter_setup_finished` | 专项配置引导与独有操作 | `script_type`、`operation_kind`、`engine_kind` |
+
+养成页手动刷新复用 `adapter_setup_finished`，`operation_kind=data_refresh`，仅在后端完整更新材料与目录后记录成功；自动缓存读取不重复采集。
+全部干员托管开关经字段保存队列复用 `useUserApi.updateUser` 的 `config_write_finished`；开启时以账号快照补入目标后才返回保存结果。每轮自动补充沿用任务终态观察，不采集托管值、账号、干员名单或目标内容。
+养成月卡选项保存复用 `useUserApi.updateUser` 的 `config_write_finished`，不发送月卡状态；材料时间为本地派生展示，不新增重算事件。
 
 历史附件视频的 `play` 意图由 `playing` 确认成功，缓冲恢复不会重复计数；请求播放前后的关联仅在内存中保存，不上报附件标识或地址。手动保存录屏仅用 `capture_path` 是否存在判断 success/skipped，不上传其内容。
 
@@ -105,10 +130,17 @@ OK-WW 更新继续使用用户 UID 作为业务目标，由入口明确传入固
 初始化准备步骤完成不代表成功；确认主连接可用后才记成功，跳过步骤、强行进入但未确认连接、
 失败分别记录。启动时自动跳过已完成的安装步骤仍需确认连接，单独标记 `flow_kind=skip`。
 
+初始化统计使用版本化事件：旧事件的 failure 包含取消，旧整体事件的 python 也可能是 Runtime 对齐失败；
+从 v2 起取消独立记为 cancelled，对齐失败记为 runtime_binary，不能直接合并新旧分类。
+后端启动明确返回 OPERATION_CANCELLED 时，完整初始化和跳过初始化路径均记录 cancelled；其他异常仍记 failure。
+界面仍使用原有失败步骤，不采集原始错误文本。
+
 阶段统计在主进程执行边界记录：Runtime 自身校验/更新为 `runtime_binary`，完整准备命令为
 `bootstrap`，单项命令对应 `python`、`repository` 或 `dependency`；失败时另带有限枚举的
-`failed_stage`。不把界面补齐的阶段或接管的 pip/Git 算成成功。旧链路完整初始化与单步重试
-在实际安装、拉取及依赖调用返回时记录。错误码只保留显式白名单，其他一律 `unknown`。
+`failed_stage`。不把界面补齐的阶段或接管的 pip/Git 算成成功。完整初始化与单步重试均在
+Runtime 实际命令返回时记录。错误码只保留显式白名单，其他一律 `unknown`。
+Electron 后端统一使用 development/managed；off 仅保留为历史统计维度，新启动不再产生。
+启动结果仍由 BackendService 唯一记录，开发环境与浏览器预览继续禁报。
 恢复选择只记录按钮动作、阶段和内置镜像类别，不记录镜像键、地址或诊断内容。
 
 QQ 绑定以当前扫码会话返回网关 `connected` 为完成；取消、替换、过期、失败和卸载分别终结，
@@ -134,10 +166,18 @@ Webhook 测试按接口实际响应记录成功或失败，网络异常记 `unkn
 脚本和用户写入覆盖共享 API，合并的保存请求不会额外计数；设置遥测开关自身不产生事件。
 专项独有保存、导入与计划编辑使用下述显式事件边界，不把配置内容带入共享统计。
 
+MAA 作业练度分析在 `useMaaCopilotApi` 的分析请求处复用 `adapter_setup_finished` 的
+`preview` 类别，后端完成分析后确认结果；请求异常记 `unknown`。不采集作业来源、
+账号练度、培养名单或分析选项，不记录 checkbox 切换、作业同步轮询或作者搜索。
+
 四种任务模式独立标记；受理不代表执行成功，跨专项整体结果标为 `multi`，不复制为各专项成功。
+整任务 `success` 只表示任务执行器正常收尾，不保证各脚本或账号的执行均成功。
 任务 ID 只用于两个最多 128 项的内存集合，恢复快照不创建观察样本。重复完成与重复创建去重；
 进程重启或集合淘汰后不保证精确一次。没有完整收到创建和完成的任务不推断结局，
 不能以观察完成数除以全部请求数声称全量成功率。
+
+任务启动目标类别由已知脚本或账号入口显式传入，缺少可靠类型时保留 `unknown`；
+首页和桌宠任务列表仅提供名称与 ID，不能推断目标类别。
 
 主要页面白名单包含任务台。停止请求受理不表示任务清理完成，最终取消仍看任务观察结果；
 全局紧急停止单独记录固定入口与请求结果。续跑统计只描述指定脚本起点或用户范围，不推断这是失败重试；
@@ -157,6 +197,10 @@ Webhook 测试按接口实际响应记录成功或失败，网络异常记 `unkn
 `script_run_started` 表示进入执行流程，可能随后预检失败、无用户或因维护全部跳过，
 不等于游戏内任务已执行或已成功。结束结果分别为 `success`、`failed`、`skipped`、`no_user`、
 `incomplete`、`error`、`cancelled`，复用现有 MAS 状态，不读取上游内部数据。
+`success` 沿用调度口径，包含 BetterGI 的「部分失败」；新增 `partial_failure=yes/no/unknown`
+分别表示 MAS 状态中出现部分失败、未出现部分失败及无法判断；`no` 不保证上游每一步均成功。
+非成功结果、旧后端与历史事件不推断该字段；
+缺少字段的历史 `success` 不能视作 `no`。
 轮次 ID 和任务 ID 仅用于本机 WS 关联与最多 128 项的内存去重，不发送至 Aptabase。
 重复边界不增加次数，恢复快照不补报；缺失开始、断线、退出或关闭遥测造成的样本不推测结局。
 后端逐轮消息通过运行时任务注册表后台发送，最多 32 项在途，拥塞时直接丢弃；
@@ -164,6 +208,7 @@ Webhook 测试按接口实际响应记录成功或失败，网络异常记 `unkn
 整任务完成不提前清掉逐轮观察，以容纳晚到的最后一轮终态。
 
 原生配置的 `open/view/save/close/timeout` 只记录请求受理或失败，不宣称 GUI 已打开或配置已保存；
+六条原生 GUI 会话共用生命周期实现，启动与停止仍由 `useTaskApi` 观察；并发停止共享一次请求，不重复计数。
 手动保存、关闭及自动超时由实际调用入口明确分类，与停止失败时是否保留会话无关。
 主列表保存共用同一入口；仅清理页面观察、没有发出停止请求的超时不虚构请求事件。
 MAA 的改动丢弃消息单独记为 `discard/discarded`，只取固定分类，不取原因正文。
@@ -187,10 +232,11 @@ MAA 的改动丢弃消息单独记为 `discard/discarded`，只取固定分类�
 自动恢复达到上限标记 `recovery_stopped`，不是后端最终结局。观察中途退出直接丢弃。
 
 主进程最多 4 个并发请求，每分钟总计最多 120 条，每事件族最多接受 60 次调用。
-共享配置写入事件 `config_write_finished` 的成功样本按进程内成功序号固定抽取每 10 次中的第 1 次，
-其他事件族不沿用该采样序号；失败不参与此采样，输出
-`sample_rate=10/1`；限频、断网、关闭、并发上限仍会丢弃，不能把乘以采样倍率的数量当精确总数。
-采样序号不落盘，导航采用相邻去重和同一频率预算。没有后台心跳、进度或逐日志事件。
+共享配置写入事件 `config_write_finished` 的成功结果分别以 1/10 概率独立随机抽样；失败不参与此采样，输出
+`sample_rate=10/1`。未入样的成功结果不占事件族调用预算；入样后仍受限频、断网、关闭、并发上限影响，
+不能把乘以采样倍率的数量当精确总数。旧版本按进程内成功序号固定抽取，每个进程的第一次保存必定入样，
+短会话会产生偏差，分析历史数据时不能直接当作随机样本。导航采用相邻去重和同一频率预算。
+没有后台心跳、进度或逐日志事件。
 
 ## 开关与传输
 
@@ -244,3 +290,48 @@ ClickHouse 在后台处理 TTL，不保证过期时刻立即物理删除。本�
 
 这不等于 84 个真实业务场景逐一通过：真实游戏、扫码、升级、虚拟屏硬件及真实混合队列/循环逐轮
 运行仍缺作者环境的执行证据。没有完成信号的原生保存和安装仍只报告请求受理。
+
+QQ 官方机器人私聊和群内提及重试脚本、启动普通或循环队列复用 `TaskManager.add_task` 的 `task.created`、脚本开始与完成通知，
+由 `taskAnalytics.ts` 原有观察者记录 `task_observed_finished`、`script_run_started` /
+`script_run_finished`，不增加第二层完成统计。QQ 命令受理、拒绝及回复不单独采集，
+不上传聊天正文、脚本名称或 QQ 标识；没有 Renderer 观察者时不补报。
+
+群成员白名单编辑与“我的ID”查询不单独采集；成员标识属于访问控制信息，不进入遥测。
+
+QQ 高级手动配置复用 `notification_binding_finished`，`action=manual_bind`、`outcome=saved` 仅表示凭据验证并保存，不代表网关 READY 或通知送达；失败记 failure，不采集 AppID、密钥或 OpenID。
+
+脚本更新下载器开关复用 `settings_change_finished`，固定键为 `script_update_takeover`，只记录开关状态与保存结果。
+
+设置页分区目录显隐复用 `settings_change_finished`，由布局组件在前端配置实际保存后记录结果。固定键为 `settings_navigation`、类别为 `other`，显示映射 `enabled`、隐藏映射 `disabled`；初次读取、窗口缩放、列数回流及目录跳转不产生事件，不上传分区标题或位置。
+专项运行前的自动检查、缓存命中、下载进度和重试不逐次采集；任务终态由各专项复用 `script_run_finished` 的原观察者负责。
+
+脚本更新公共入口沿用这一观察边界，不另发完成事件。MFW、M9A、MSS 的自动更新统一在用户任务之前执行；更新时机配置保存仍由 `useScriptApi.updateScript` 观察，目录、版本和调度标识不进入匿名统计。
+官方安装器没有独立、可靠的统计完成契约，不把下载完成或本地包登记当成安装完成，也不上传版本、路径或下载地址。
+
+- MaaEnd 程序更新接管：配置保存复用 `useScriptApi.updateScript` 的 `config_write_finished`；检查、准备回退及安装拦截由现有 `script_run_finished` 观察任务终态。下载进度、哈希和路径不单独采集。
+
+- 奇想盒运行前后端更新：配置保存复用 `useScriptApi.updateScript` 的 `config_write_finished`；更新准备失败继续运行与安装未完成拦截沿用任务终态。后端更新阶段不新增独立事件，不将下载或 pip 受理当作安装成功。
+
+
+任务树迁移沿用 `useTaskApi.ts` 的请求受理观察和 `taskAnalytics.ts` 的创建/完成观察。
+`ScriptView` 是有限模式类别；队列/托管/用户运行 UUID 只用于本地关联，不进入事件属性。
+只读查看的打开请求仍使用 `native_config_action_finished` 的 `view` 操作；恢复快照不新增执行样本。
+独立维护请求沿用历史 `Update` 统计类别，仅表示受理，不把它加入公共调度模式或将受理记成完成。
+
+队列触发设置复用 queue_schedule_changed：启动、定时、循环可独立启用；队列级间隔保存记录 interval，重置计时请求记录 reset。重置只表示请求受理，不表示新任务启动或完成。队列项星期保存记录 queue_time/days；不采集具体间隔、日期或时间。
+HSR 运行前更新复用公共更新入口和 `script_run_finished` 的任务终态观察；更新选项保存沿用 `useScriptApi.updateScript`，不新增逐包、逐引擎或进度事件，不采集安装路径、版本及 CDK。
+
+## 渲染进程恢复
+
+主进程 `rendererRecoveryService.ts` 是重载结果的唯一观察者。保留
+`renderer_recovery_decided` 的 accepted 含义；新增 `renderer_recovery_finished`，
+每次真正调用重载最多一条。主页面加载完成且 Vue 挂载后的专用就绪 IPC 均收到才记 success；
+主 frame 加载失败、再次退出或 reload 抛错记 failure，30 秒未确认记 unknown；
+窗口关闭、应用退出或 Windows 会话结束打断观察记 cancelled。子 frame 失败与旧导航的
+ERR_ABORTED 不结束当前尝试。系统退出不触发新的恢复决策或崩溃事件，取消关机后恢复识别。
+
+两类统计沿用主进程有限字段、开关代次与限频，不上传退出码、加载地址或错误文本。
+Sentry 的诊断事件另保留退出码、退出次数、耗时和加载错误码的数值白名单；自由文本仍丢弃。
+Sentry 重载结果也绑定开始时的开关代次，关闭再开启不补发旧结果；不等待发送或新增退出 flush。
+
+通用脚本计划表按原有计划管理与原生配置会话边界观察；仅新增计划类型分类 `UniversalPlanConfig`。
