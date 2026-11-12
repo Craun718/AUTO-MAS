@@ -33,7 +33,7 @@ from app.core.notify.task_content import (
     build_script_statistics_payload as build_script_statistics_payload,
 )
 from app.core.ws import protocol
-from app.models.config import OkNteConfig, OkNteUserConfig
+from app.models.config import OkNteConfig, OkNtePlanConfig, OkNteUserConfig
 from app.models.notification import LocalNotice
 from app.models.schema import HistoryAggregationItem, HistoryWrite, WSTaskNoticeData
 from app.models.task import LogRecord, ScriptItem, UserItem
@@ -326,6 +326,7 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
         self.config_base, self.native_base = resolve_config_base(
             self.cur_user_config, CONFIG_BASE_SHARED
         )
+        self.plan_active = self.cur_user_config.Info.PlanMode != "Fixed"
         self.curdate = ""
         self.user_run_result_persisted = False
         self.daily_activity_required = True
@@ -364,6 +365,12 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
         if self.script_config.Script.ConfigPath is None:
             return "请设置 OK-NTE 配置文件路径"
 
+        if (
+            self.cur_user_config.Info.PlanMode != "Fixed"
+            and self.script_config.Script.ConfigPathMode == "File"
+        ):
+            return "OK-NTE 计划需要文件夹配置模式，请选择日常配置所在文件夹"
+
         await self._reset_daily_proxy_count()
         # 单独运行脚本是用户主动指定的一次性运行，不受单日代理次数上限约束
         if (
@@ -388,6 +395,7 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
         if (
             self.script_config.Game.Enabled
             and self.script_config.Game.Type == "Client"
+            and self.script_config.Game.LaunchBeforeTask
             and (
                 not self.script_config.Game.Path
                 or not self.script_config.Game.Path.is_file()
@@ -477,7 +485,9 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
 
         # 当前账号配置
 
-        self.task_index = int(self.cur_user_config.Task.TaskIndex)
+        self.task_index = (
+            2 if self.plan_active else int(self.cur_user_config.Task.TaskIndex)
+        )
         self.exit_on_finish = bool(self.cur_user_config.Task.ExitOnFinish)
 
         extra_args = split_args(self.script_config.Script.Arguments)
@@ -597,6 +607,16 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
         target_dir = (
             self.script_config_path if folder_mode else self.script_config_path.parent
         )
+        if self.plan_active:
+            from app.core import Config
+            from app.models.schema import OkNtePlanKey
+
+            from .tools.plan import apply_plan
+
+            plan = Config.PlanConfig[self.cur_user_config.Info.PlanMode]
+            if not isinstance(plan, OkNtePlanConfig):
+                raise ValueError("所选计划不是 OkNte 计划表")
+            apply_plan(target_dir, OkNtePlanKey.model_validate(plan.get_current_key()))
         self.daily_activity_required = _oknte_daily_activity_enabled(target_dir)
         if folder_mode:
             _utils_io.mark_native_config_injected(
@@ -634,6 +654,8 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
 
         # 原生来源：原生配置不属于 MAS，不得把它抄回 MAS 侧 ConfigFile——否则
         # 下一次切回独立来源会把这个原生来源账号的原生配置当成他的独立配置。
+        if self.plan_active:
+            return
         quick = user_uses_quick_config(self.cur_user_config)
         if self.native_base and not quick:
             logger.info("OK-NTE 原生来源配置：跳过配置回写 MAS")
@@ -1114,15 +1136,13 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
         return bool(self.script_config.Game.Enabled)
 
     def _mas_should_close_game_after_success(self) -> bool:
-        return self._game_management_enabled() and bool(
-            self.script_config.Game.CloseOnFinish
-        )
+        return bool(self.script_config.Game.CloseOnFinish)
 
     def _mas_should_close_game_on_retry(self) -> bool:
-        """失败/重试/启动游戏失败：总开关开启且任一生周期子项启用时结束游戏"""
-        return self._game_management_enabled() and bool(
-            self.script_config.Game.LaunchBeforeTask
-            or self.script_config.Game.CloseOnFinish
+        """独立关闭开启，或由 MAS 启动游戏需要重试时结束游戏。"""
+        return bool(self.script_config.Game.CloseOnFinish) or (
+            self._game_management_enabled()
+            and bool(self.script_config.Game.LaunchBeforeTask)
         )
 
     def _resolve_log_file_path(self) -> Path:
@@ -1411,17 +1431,22 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
             except Exception as e:
                 logger.opt(exception=True).warning(f"中止 OK-NTE 进程失败: {exe} ({e})")
         if self.script_config.Game.Enabled and self.script_config.Game.Type == "Client":
-            try:
-                launcher_path = self._resolve_launcher_path(use_script_fallback=False)
-                if launcher_path is not None:
-                    await process.kill_process(launcher_path, kill_tree=False)
-                    if launcher_path.name.casefold() == "ntegloballauncher.exe":
-                        # 国际服入口会退出，实际窗口由安装目录中的独立进程承载。
-                        window_process = launcher_process_paths(launcher_path)[1]
-                        # 不结束子进程：游戏可能仍属于此进程树，由游戏关闭策略单独处理。
-                        await process.kill_process(window_process, kill_tree=False)
-            except Exception as e:
-                logger.opt(exception=True).warning(f"中止异环启动器进程失败: {e}")
+            await self._kill_launcher_process(use_script_fallback=False)
+
+    async def _kill_launcher_process(self, *, use_script_fallback: bool) -> None:
+        try:
+            launcher_path = self._resolve_launcher_path(
+                use_script_fallback=use_script_fallback
+            )
+            if launcher_path is not None:
+                await process.kill_process(launcher_path, kill_tree=False)
+                if launcher_path.name.casefold() == "ntegloballauncher.exe":
+                    # 国际服入口会退出，实际窗口由安装目录中的独立进程承载。
+                    window_process = launcher_process_paths(launcher_path)[1]
+                    # 不结束子进程：游戏由游戏关闭策略单独处理。
+                    await process.kill_process(window_process, kill_tree=False)
+        except Exception as e:
+            logger.opt(exception=True).warning(f"中止异环启动器进程失败: {e}")
 
     async def _kill_game_process(self) -> None:
         """结束游戏：不依赖 LaunchBeforeTask（可自行开游戏，由 CloseOnFinish/失败重试触发）"""
@@ -1433,6 +1458,8 @@ class AutoProxyTask(ScriptAutoProxyBase[OkNteConfig, OkNteUserConfig]):
                 logger.opt(exception=True).warning(f"通过进程管理器关闭异环失败: {e}")
         try:
             if game_type == "Client":
+                # 明确关闭游戏时也清理启动器，包括由本体启动且未开启托管的情况。
+                await self._kill_launcher_process(use_script_fallback=True)
                 # Game.Path 是启动器，游戏本体按进程名结束；进程管理器只跟踪
                 # 启动器，HTGame.exe 由启动器拉起、可能不在其进程树内。
                 # 全进程扫描放到线程里，不阻塞事件循环
