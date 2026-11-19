@@ -7,6 +7,12 @@ import {
 } from '@/utils/analytics'
 
 const screens: Record<string, AnalyticsScreen> = {
+  Plugins: 'plugins',
+  PluginMarket: 'plugin_market',
+  // 更新页签暂归入插件中心，单列页面类别需同步扩展主进程白名单。
+  PluginUpdates: 'plugins',
+  PluginSettings: 'plugin_settings',
+  PluginPage: 'plugin_settings',
   Tools: 'tools',
   Initialization: 'initialization',
   Home: 'home',

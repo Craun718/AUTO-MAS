@@ -43,14 +43,13 @@ from app.utils import io as _utils_io
 
 from .AutoProxy import (
     _OKWW_REL_APP_JSON,
-    _OKWW_REL_CONFIG_DIR,
     _OKWW_REL_EXE,
     AutoProxyTask,
-    _okww_config_base,
 )
 from .BatchProxy import BatchProxyTask
 from .ScriptConfig import ScriptConfigTask
 from .tools.backup_archive import archive_native_backup
+from .tools.config_paths import _OKWW_REL_CONFIG_DIR, _okww_config_base
 from .Update import WuwaUpdateTask
 
 logger = get_logger("OK-WW 调度器")
@@ -306,7 +305,10 @@ class OkwwManager(ScriptManagerBase):
                     result = await candidate.check()
                     if result == "Pass":
                         participants.append(user)
-                        arguments = candidate._build_run_arguments()
+                        arguments = (
+                            candidate._build_run_arguments(),
+                            candidate.native_config_key(),
+                        )
                         if not argument_groups or arguments != previous_arguments:
                             argument_groups.append([])
                         argument_groups[-1].append(user)

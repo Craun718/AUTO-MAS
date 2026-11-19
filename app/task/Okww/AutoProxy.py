@@ -21,6 +21,7 @@ import time
 import uuid
 from contextlib import suppress
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from app.config import ConfigCollection
@@ -48,27 +49,34 @@ from app.utils import (
     ProcessManager,
     get_logger,
     is_process_alive,
-    is_process_running,
     log_box,
     process,
 )
 from app.utils import constants as _utils_constants
 from app.utils import io as _utils_io
 from app.utils.common.log import sources as log_source
+from app.utils.common.process.manager import has_process_window
+from app.utils.common.process.session import (
+    DesktopProcessTarget,
+    desktop_process_target,
+)
 
 from . import push_log as _push_log
-from .tools import async_switch_account
+from .tools.account_switch import async_switch_account
 from .tools.arguments import build_custom_arguments
 from .tools.arguments import daily_task_argument as _daily_task_argument
 from .tools.backup_archive import (
     archive_mas_runtime_backup,
-    mas_config_dir,
-    owner_for_mode,
     read_overlay_values,
 )
 from .tools.batch_logs import (
     NATIVE_SWITCH_UNSUPPORTED_MESSAGE,
     NativeSwitchUnsupportedError,
+)
+from .tools.config_paths import (
+    _OKWW_REL_CONFIG_DIR,
+    _okww_config_base,
+    _okww_mas_config_dir,
 )
 from .tools.game_update import update_game_via_launcher
 from .tools.launcher_start import (
@@ -129,7 +137,6 @@ _OKWW_SUCCESS_LOG: tuple[str, ...] = (
 # ⚠️ 与前端 OkwwScriptEdit.vue 的 OKWW_EXE_NAME 保持同步，改这里时需同步改前端
 _OKWW_REL_EXE = "ok-ww.exe"
 _OKWW_REL_APP_JSON = "data/apps/ok-ww/app.json"
-_OKWW_REL_CONFIG_DIR = "data/apps/ok-ww/working/configs"
 _OKWW_REL_LOG_FILE = "data/apps/ok-ww/working/logs/ok-script.log"
 _OKWW_REL_PYTHONW = "data/apps/ok-ww/python/pythonw.exe"
 _OKWW_TRACK_PROCESS_NAME = "pythonw.exe"
@@ -137,20 +144,6 @@ _OKWW_UPDATE_METHOD = "AUTO_UPDATE"
 _OKWW_LOG_TIME_START = 1
 _OKWW_LOG_TIME_END = 23
 _OKWW_LOG_TIME_FORMAT = "%Y-%m-%d %H:%M:%S,%f"
-
-
-def _okww_config_base(raw: object) -> str:
-    """读取 OK-WW 配置来源（base 三态），并兼容旧版字面量。"""
-
-    return _utils_constants.normalize_base_source(raw) or _utils_constants.BASE_SHARED
-
-
-def _okww_mas_config_dir(script_id: str, user_id: str, base: str) -> Path:
-    base = _okww_config_base(base)
-    owner = owner_for_mode(base, user_id)
-    if owner is None:
-        raise ValueError("原生来源不使用 MAS 全量配置目录")
-    return mas_config_dir(script_id, owner)
 
 
 def _update_json(path: Path, values: dict[str, object]) -> None:
@@ -492,11 +485,10 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
             self.script_config_path / "Basic Options.json",
             {"Exit App when Game Exits": True},
         )
-        from .tools.plan import task_config
+        from .tools.config_fields import runtime_panels
 
-        task = task_config(self.cur_user_config)
-        if task:
-            _update_json(self.script_config_path / "DailyTask.json", task)
+        for filename, values in runtime_panels(self.cur_user_config).items():
+            _update_json(self.script_config_path / filename, values)
 
     async def set_okww(self) -> None:
         """将 MAS 侧 OK-WW 任务配置下发到脚本 working 目录（对齐 General.set_general）。"""
@@ -652,7 +644,7 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
                     logger.info("检测到鸣潮客户端进程正在运行，跳过重复启动")
                     await self._note_launch_arguments_skipped()
                     return
-            elif is_process_running(_WUWA_CLIENT_PROCESS):
+            elif await has_process_window(_WUWA_CLIENT_PROCESS):
                 try:
                     await self.game_manager.search_process(
                         self._game_process_info(),
@@ -683,7 +675,9 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
             raise RuntimeError("未找到鸣潮官方启动器路径，请重新导入启动器")
         await self._push_dispatch_log("未检测到运行中的客户端，正在拉起官方启动器...")
         await self.game_manager.open_process(
-            launcher_path, *split_args(self.script_config.Game.Arguments)
+            launcher_path,
+            *split_args(self.script_config.Game.Arguments),
+            retain_desktop_descendants=True,
         )
         await self._push_dispatch_log("启动器已拉起，正在等待点击「进入游戏」...")
         # 启动器交互在后台线程内同步执行，on_log 契约是同步回调；
@@ -766,8 +760,32 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
             find_client_pids(self.game_process_path, self.launcher_path)
         )
 
+    async def _desktop_maintenance_detect(
+        self, desktop: DesktopProcessTarget
+    ) -> str | None:
+        from app.task.desktop_session_worker import detect_desktop_maintenance
+
+        return await detect_desktop_maintenance(
+            desktop,
+            "okww_detect_maintenance",
+            {
+                "client_path": str(self.game_process_path)
+                if self.game_process_path
+                else None,
+                "launcher_path": str(self.launcher_path)
+                if self.launcher_path
+                else None,
+            },
+        )
+
     async def main_task(self):
         await self.prepare()
+        desktop = desktop_process_target.get()
+        detect_in_desktop = (
+            partial(self._desktop_maintenance_detect, desktop)
+            if desktop is not None
+            else None
+        )
         self.curdate = datetime.now(tz=_utils_constants.UTC4).strftime("%Y-%m-%d")
         if self.cur_user_config.Data.LastProxyDate.strftime("%Y-%m-%d") != self.curdate:
             self.cur_user_config.Data.LastProxyDate = datetime.now(
@@ -837,7 +855,9 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
             # 鸣潮尚未接入维护公告源；游戏窗口就绪后按明确维护弹窗跳过当前账号。
             # 登录期间再由切号流程检查同一判据，避免维护被误判为登录失败；
             # 维护不会在重试间隔内结束，不再消耗剩余尝试次数
-            if await self.skip_on_game_maintenance(self._maintenance_detect):
+            if await self.skip_on_game_maintenance(
+                self._maintenance_detect, detect_in_desktop=detect_in_desktop
+            ):
                 break
 
             # 游戏启动成功后、下发脚本配置前，按「运行前由 MAS 切换账号」开关切号。
@@ -926,7 +946,11 @@ class AutoProxyTask(ScriptAutoProxyBase[OkwwConfig, OkwwUserConfig]):
 
             self.wait_event.clear()
             maintenance_watch = asyncio.create_task(
-                self.watch_game_maintenance(self._maintenance_detect, self.wait_event)
+                self.watch_game_maintenance(
+                    self._maintenance_detect,
+                    self.wait_event,
+                    detect_in_desktop=detect_in_desktop,
+                )
             )
             try:
                 await self.wait_event.wait()

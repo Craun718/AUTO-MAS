@@ -37,15 +37,15 @@ from app.models.config import OkwwConfig, OkwwUserConfig
 from app.utils import BASE_INDEPENDENT, BASE_NATIVE, BASE_SHARED, get_logger
 from app.utils import io as _utils_io
 
-from ..AutoProxy import (
-    _OKWW_REL_CONFIG_DIR,
-    _okww_config_base,
-    _okww_mas_config_dir,
-)
 from .backup_archive import (
     mas_rollback_point,
     read_overlay_values,
     restore_mas_backup,
+)
+from .config_paths import (
+    _OKWW_REL_CONFIG_DIR,
+    _okww_config_base,
+    _okww_mas_config_dir,
 )
 
 logger = get_logger("OK-WW 配置目录")
@@ -59,11 +59,13 @@ async def initialize_user(
 ) -> None:
     """初始化失败时撤回新成员，集合提交由公共入口提供，文件副作用留在专项。"""
     user_config = cast(OkwwUserConfig, user)
+    if user_config.Info.Base == BASE_NATIVE:
+        return
     try:
         await ensure_user_config_dir(
             script_config=cast(OkwwConfig, script),
             user_id=str(user.uid),
-            base=str(user_config.Info.Base or BASE_SHARED),
+            base=user_config.Info.Base,
         )
     except (Exception, asyncio.CancelledError):
         # 保留异常回滚；取消也在原 Task 撤回后原样传播。
