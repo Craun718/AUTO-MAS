@@ -3,7 +3,7 @@
  * 协调 Runtime 准备与后端启动
  */
 
-import { BackendService } from './backendService'
+import { BackendService, BackendStartResult } from './backendService'
 import { getBackendOwnership } from './instanceConfig'
 import { RUNTIME_KILL_WAIT_MS, RUNTIME_STOP_TIMEOUT_MS, waitForSettle } from './runtime/shutdown'
 import { RuntimeLaunchMode, RuntimeRemediation, resolveRuntimeLaunchConfig } from './runtime'
@@ -21,6 +21,8 @@ import {
 
 // 导入日志服务
 import { getLogger } from './logger'
+import { canRetryStartup } from './startupRecovery'
+import { localStartupAttempt, inStartupOperation } from './startupHardware/monitor'
 const logger = getLogger('初始化服务')
 
 // ==================== 类型定义 ====================
@@ -67,12 +69,20 @@ export interface InitializationResult {
   completedStages: string[]
   failedStage?: string
   failureOrigin?: 'runtime_binary'
+  networkUnavailable?: true
   /** 失败时按需透传 Runtime 的结构化详情。 */
   code?: string
   retryable?: boolean
   remediation?: RuntimeRemediation[]
   logs?: string
   logPath?: string
+  runtimeFailure?: BackendStartResult['runtimeFailure']
+}
+
+interface DesktopStartupAttempt {
+  attempt: number
+  durationMs: number
+  result: InitializationResult
 }
 
 // ==================== 初始化服务类 ====================
@@ -96,6 +106,7 @@ export class InitializationService {
     fullInitialization: boolean
     state: 'running' | 'ready' | 'failed'
     progress: InitializationProgress[]
+    attempts: DesktopStartupAttempt[]
   } | null = null
   private closing = false
   private environmentOperation: Promise<unknown> | null = null
@@ -123,6 +134,7 @@ export class InitializationService {
       fullInitialization,
       state: 'running',
       progress: [],
+      attempts: [],
     }
     const state = this.desktopState
     const publish = (progress: InitializationProgress) => {
@@ -135,8 +147,64 @@ export class InitializationService {
     this.desktopStartup = Promise.resolve()
       .then(async () => {
         if (this.closing) return this.cancelledStartup()
-        if (fullInitialization) return this.initialize(publish)
-        return this.startBackendStage(publish, 7, [])
+        let prepareEnvironment = fullInitialization
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          if (this.closing) return this.cancelledStartup()
+          if (attempt > 1) localStartupAttempt()?.retry()
+          const startedAt = performance.now()
+          logger.info(`桌面启动尝试 ${attempt}/2 开始`)
+          let failedProgress: InitializationProgress | undefined
+          const attemptProgress = (progress: InitializationProgress) => {
+            // 自动恢复仍属同一次进行中的启动，不向窗口提前发布最终失败。
+            if (progress.status === 'failed') failedProgress = progress
+            else publish(progress)
+          }
+          const result = prepareEnvironment
+            ? await this.initialize(attemptProgress)
+            : await this.startBackendStage(attemptProgress, 7, [])
+          const durationMs = performance.now() - startedAt
+          state.attempts.push({ attempt, durationMs, result })
+          if (this.closing) return this.cancelledStartup()
+          logger.info(
+            `桌面启动尝试 ${attempt}/2 ${result.success ? '完成' : '失败'}，耗时 ${durationMs.toFixed(1)}ms` +
+              (result.code ? `，code=${result.code}` : '')
+          )
+          const recover = attempt === 1 && canRetryStartup(result)
+          if (result.success || !recover || this.closing) {
+            if (failedProgress) publish(failedProgress)
+            return result
+          }
+          const deadline = performance.now() + RUNTIME_STOP_TIMEOUT_MS + RUNTIME_KILL_WAIT_MS
+          try {
+            const [stopped] = await Promise.all([
+              this.backendService.stopBackend(),
+              this.runtimeService?.settleFailedAttempt(Math.max(0, deadline - performance.now())),
+            ])
+            if (!stopped.success) throw new Error(stopped.error || '无法确认上一轮后端已结束')
+          } catch (error) {
+            const cleanupError = error instanceof Error ? error.message : String(error)
+            logger.error(`启动恢复前收口失败：${cleanupError}`)
+            if (failedProgress) publish(failedProgress)
+            return {
+              ...result,
+              retryable: false,
+              logs: [result.logs, cleanupError].filter(Boolean).join('\n'),
+            }
+          }
+          if (this.closing) return this.cancelledStartup()
+          prepareEnvironment &&= !result.completedStages.includes('dependency')
+          logger.warn('上一轮启动已收口，自动再试一次')
+          if (failedProgress)
+            publish({
+              ...failedProgress,
+              status: 'running',
+              progress: 0,
+              indeterminate: true,
+              runtimeStatus: 'retrying',
+              message: '正在重新尝试启动',
+            })
+        }
+        throw new Error('启动尝试次数已耗尽')
       })
       .catch((error: unknown): InitializationResult => ({
         success: false,
@@ -352,7 +420,19 @@ export class InitializationService {
       status: 'started',
     })
 
-    const backendResult = await this.backendService.startBackend()
+    const backendResult = await inStartupOperation(() =>
+      this.backendService.startBackend({
+        onProgress: message =>
+          onProgress?.({
+            stage: 'backend',
+            stageIndex: INITIALIZATION_STAGE_INDEX.backend,
+            totalStages,
+            progress: 0,
+            message,
+            status: 'started',
+          }),
+      })
+    )
     if (!backendResult.success) {
       onProgress?.({
         stage: 'backend',
@@ -371,6 +451,7 @@ export class InitializationService {
         retryable: backendResult.retryable,
         remediation: backendResult.remediation,
         logs: backendResult.logs,
+        runtimeFailure: backendResult.runtimeFailure,
       }
     }
 
@@ -414,11 +495,13 @@ export class InitializationService {
       completedStages,
       failedStage: outcome.failedStage,
       failureOrigin: outcome.failureOrigin,
+      networkUnavailable: outcome.networkUnavailable,
       code: outcome.code,
       retryable: outcome.retryable,
       remediation: outcome.remediation,
       logs: outcome.logs,
       logPath: outcome.logPath,
+      runtimeFailure: outcome.runtimeFailure,
     }
   }
 

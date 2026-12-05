@@ -38,6 +38,7 @@
     "couldNotOpenLink": "Could not open the link — copy the address manually",
     "maximizeWindow": "Maximize",
     "minimize": "Minimize",
+    "minimizeFailed": "Could not minimize the window",
     "minimizeMasToTray": "Minimize MAS to tray",
     "minimizeToTrayFailed": "Could not minimize to the tray. Check your tray settings.",
     "pleaseWaitAppClosing": "Please wait, the app is closing",
@@ -92,7 +93,9 @@
       "updateRuntime": "Update Runtime"
     },
     "msg": {
+      "backingUpUpgrade": "Backing up data from before the upgrade…",
       "execFailed": "Execution failed",
+      "autoRetry": "Retrying startup",
       "initDone": "Setup complete",
       "initFailed": "Setup failed",
       "skippedStep": "Skipped {step}"
@@ -218,6 +221,7 @@
     "recover": "Back to initialization"
   },
   "apiErrors": {
-    "settingsLoadFailed": "Failed to load settings"
+    "settingsLoadFailed": "Failed to load settings",
+    "pluginPanelFallback": "The plugin panel is unavailable. Using the built-in editor."
   }
 }

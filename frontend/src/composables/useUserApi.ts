@@ -6,7 +6,7 @@ import { message } from 'ant-design-vue'
 import { translate as t } from '@/i18n'
 import { Service } from '@/api'
 import type {
-  UserInBase,
+  UserCreateIn,
   UserCreateOut,
   UserUpdateIn,
   UserDeleteIn,
@@ -25,7 +25,9 @@ import {
 const logger = window.electronAPI.getLogger('用户API')
 
 interface AddUserOptions {
+  firstOnly?: boolean
   showError?: boolean
+  playSuccessSound?: boolean
 }
 
 export function useUserApi() {
@@ -47,8 +49,9 @@ export function useUserApi() {
     const showError = options.showError ?? true
 
     try {
-      const requestData: UserInBase = {
+      const requestData: UserCreateIn = {
         scriptId,
+        firstOnly: options.firstOnly,
       }
 
       const response = await Service.addUserApiScriptsUserAddPost(requestData)
@@ -60,9 +63,10 @@ export function useUserApi() {
       }
 
       operation.finish({ script_type, outcome: response.userId ? 'success' : 'failure' })
-      // 播放添加用户成功音频
-      const { playSound } = useAudioPlayer()
-      await playSound('add_user')
+      if (options.playSuccessSound !== false) {
+        const { playSound } = useAudioPlayer()
+        await playSound('add_user')
+      }
 
       return response
     } catch (err) {

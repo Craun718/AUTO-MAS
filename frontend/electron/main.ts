@@ -1,5 +1,10 @@
+import { finishAssetPackageJobs } from './services/assetPackageProcess'
 import { detachPromptVirtualDisplay } from './services/virtualDisplayPromptActions'
-import { observeDiagnosticExport, observeDataBackup } from './services/diagnosticAnalytics'
+import {
+  diagnosticScriptType,
+  observeDiagnosticExport,
+  observeDataBackup,
+} from './services/diagnosticAnalytics'
 import { beginMainFeature } from './services/featureAnalytics'
 import { analyticsDuration } from './services/analyticsPolicy'
 import {
@@ -34,6 +39,7 @@ import * as path from 'path'
 import { getAppRoot } from './services/environmentService'
 import {
   registerInitializationHandlers,
+  getBackendService,
   startDesktopStartup,
   stopDesktopStartup,
   checkCriticalFilesViaRuntime,
@@ -41,6 +47,9 @@ import {
   resolveRuntimeInitContext,
 } from './ipc/initializationHandlers'
 import { registerFileHandlers } from './ipc/fileHandlers'
+import { registerAppUpdateHandlers, stopAppUpdateForShutdown } from './ipc/appUpdateHandlers'
+import { registerUpgradeBackupHandlers } from './ipc/upgradeBackupHandlers'
+import { recoverUpdateMaterials } from './services/updateStaging'
 import { registerFluxdownInstallHandlers } from './ipc/fluxdownInstallHandlers'
 import {
   isAnalyticsSender,
@@ -65,32 +74,29 @@ import { createMasDesktopMascotCapabilities } from './services/masDesktopMascotC
 import { DEFAULT_MASCOT_MENU } from './services/mascotMenuDefinition'
 import { getAppearance } from './services/appearanceService'
 import { getMascot } from './services/mascotPackageService'
-import { registerOkwwPathDiscoveryHandlers } from './ipc/okwwPathDiscoveryHandlers'
+import { registerMysteryHandlers } from './ipc/mysteryHandlers'
+import { registerDesktopSession } from './ipc/desktopSessionHandlers'
 import {
   canElectronExitImmediately,
   canRequestRendererClose,
   markForceQuitFailed,
 } from './quitCoordinationState'
 import { attachRendererRecovery } from './services/rendererRecoveryService'
+import { promptLowPageZoom } from './services/pageZoomPrompt'
 import { patchConfigFile } from './utils/configFile'
 
 import { getLogger, initializeLogger } from './services/logger'
 import { readLogContent, readLogIncrement } from './services/logFileReader'
-import { CollectorState, addDirectory } from './services/issueReportCore'
-import { createBetterGIIssueReport } from './services/bettergiIssueReportService'
-import { openMaaEndLogBundles } from './services/maaEndIssueReportService'
-import { createMaaIssueReport } from './services/maaIssueReportService'
 import {
-  createM9AIssueReport,
-  createMSSIssueReport,
-  createMaaFWIssueReport,
-  listMaaFWIssueReportScripts,
-  maafwIssueReportFileNamePrefix,
-} from './services/maafwIssueReportService'
-import { createOkwwIssueReport } from './services/okwwIssueReportService'
-import { createOkNteIssueReport } from './services/okNteIssueReportService'
-import { createZzzOdIssueReport } from './services/zzzOdIssueReportService'
-import { createWhimboxIssueReport } from './services/whimboxIssueReportService'
+  CollectorState,
+  addDirectory,
+  findCurrentIssueReportScript,
+  resolveIssueReportScriptType,
+} from './services/issueReportCore'
+import { createInstallationIssueReport } from './services/installationIssueReportService'
+import { openSegmentedIssueReport } from './services/maaEndIssueReportService'
+import { resolveFrameworkIssueReport } from './services/maafwIssueReportService'
+import { fetchInstalledIssueReportRules } from './services/specialtyIssueReportRules'
 import {
   configureMainSentry,
   recordMainCount,
@@ -102,16 +108,20 @@ import {
   resolveStopAllTasksShortcut,
   isDevelopmentEnvironment,
   getDevelopmentServerUrl,
+  getDeveloperBackendRepo,
   getRendererEnvironmentArguments,
   getBackendOwnership,
 } from './services/instanceConfig'
 import { resolveRuntimeLaunchModeDetail } from './services/runtime'
+import { resolveUpgradeBackupVersion } from './services/backendService'
+import { setupStartupHardware, localStartupAttempt } from './services/startupHardware/monitor'
+import { startupProbeConfig, flushStartupHardwareLog } from './services/startupHardware/config'
 import AdmZip = require('adm-zip')
 import { migrateUserData, selectUserDataLock } from './services/userDataMigration'
 import { recordDesktopStartup } from './services/startupTiming'
 
 // 开发版目录必须在 app ready 之前确定。
-applyInstanceIdentity()
+const hasExplicitDeveloperHome = applyInstanceIdentity()
 
 // 初始化日志系统（必须在创建 logger 之前）
 initializeLogger()
@@ -119,10 +129,10 @@ recordDesktopStartup('主进程模块加载')
 const logger = getLogger('主进程')
 
 const targetUserDataPath = app.getPath('userData')
-const legacyUserDataPath = path.join(
-  app.getPath('appData'),
-  isDevelopmentEnvironment() ? 'frontend-dev' : 'frontend'
-)
+// 工作树显式隔离的 profile 不获取公共旧锁，也不导入旧数据。
+const legacyUserDataPath = hasExplicitDeveloperHome
+  ? undefined
+  : path.join(app.getPath('appData'), isDevelopmentEnvironment() ? 'frontend-dev' : 'frontend')
 let lockPath: string
 try {
   lockPath = selectUserDataLock(legacyUserDataPath, targetUserDataPath)
@@ -202,12 +212,10 @@ async function stopAllTasksByShortcut(source: 'shortcut' | 'tray' = 'shortcut'):
   logger.info(`触发全局快捷键 ${STOP_ALL_TASKS_SHORTCUT}，开始停止所有任务`)
 
   try {
-    const apiUrl = `${getLocalApiEndpoint()}/api/dispatch/stop`
-    const response = await fetch(apiUrl, {
+    const endpoint = getLocalApiEndpoint()
+    const response = await fetch(`${endpoint}/api/dispatch/stop`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ taskId: 'ALL' }),
     })
 
@@ -307,10 +315,10 @@ const isAutoStart = process.argv.includes('--auto-start') || isScheduledWakeup
 // 配置接口
 interface AppConfig extends DesktopMascotHostPreferences {
   confirmBeforeClose: boolean
+  upgradeBackup?: { enabled?: boolean; directory?: string | null }
   lastCloseAction: 'quit' | 'tray'
   UI: {
     IfShowTray: boolean
-    IfToTray: boolean
     IfHideCloseButton: boolean
     location: string
     maximized: boolean
@@ -337,7 +345,6 @@ const defaultConfig: AppConfig = {
   lastCloseAction: 'quit',
   UI: {
     IfShowTray: false,
-    IfToTray: false,
     IfHideCloseButton: false,
     location: '100,100',
     maximized: false,
@@ -416,6 +423,7 @@ function createTray(): boolean {
 
   // 尝试多个可能的图标路径
   const iconPaths = [
+    ...(process.platform === 'darwin' ? [path.join(app.getAppPath(), 'public/logo.png')] : []),
     path.join(__dirname, '../public/AUTO-MAS.ico'),
     path.join(process.resourcesPath, 'assets/AUTO-MAS.ico'),
     path.join(app.getAppPath(), 'public/AUTO-MAS.ico'),
@@ -447,7 +455,9 @@ function createTray(): boolean {
   }
 
   try {
-    tray = new Tray(trayIcon)
+    tray = new Tray(
+      process.platform === 'darwin' ? trayIcon.resize({ width: 18, height: 18 }) : trayIcon
+    )
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     logger.error(`创建托盘失败: ${errorMsg}`)
@@ -465,7 +475,7 @@ function createTray(): boolean {
   tray.on('click', () => {
     if (!mainWindow) return
     if (mainWindow.isVisible()) {
-      hideMainWindow()
+      hideMainWindowToTray()
     } else {
       showMainWindow()
     }
@@ -485,16 +495,6 @@ function showMainWindow(): void {
   mainWindow.show()
   mainWindow.focus()
   updateTrayVisibility(loadConfig())
-}
-
-// 隐藏主窗口
-function hideMainWindow(): void {
-  if (!mainWindow) return
-  const currentConfig = loadConfig()
-  if (currentConfig.UI.IfToTray) {
-    mainWindow.setSkipTaskbar(true) // 隐藏任务栏图标
-  }
-  mainWindow.hide()
 }
 
 function hideMainWindowToTray(): boolean {
@@ -554,7 +554,7 @@ function handleTrayAction(item: TrayItem): void {
       showMainWindow()
       break
     case 'hide':
-      hideMainWindow()
+      hideMainWindowToTray()
       break
     case 'stopAll':
       void stopAllTasksByShortcut('tray')
@@ -622,7 +622,10 @@ function cancelQuitRequest(token?: number): void {
   showMainWindow()
 }
 
-function finishCoordinatedQuit(): void {
+async function finishCoordinatedQuit(): Promise<void> {
+  if (coordinatedQuit) return
+  await stopAppUpdateForShutdown(true)
+  await finishAssetPackageJobs()
   if (coordinatedQuit) return
   closeTelemetry?.finish({
     close_kind: forceQuitInProgress ? 'force' : closeTelemetryKind,
@@ -650,7 +653,7 @@ async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
   try {
     await forceKillRelatedProcesses()
     // Runtime 终态确认后才允许 Electron 退出。
-    finishCoordinatedQuit()
+    await finishCoordinatedQuit()
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     closeTelemetry?.finish({ close_kind: 'force', outcome: 'failure' })
@@ -687,6 +690,12 @@ async function forceQuitAfterRendererTimeout(reason: string): Promise<void> {
 function requestRendererClose(reason: string, confirmRunningTasks = false): void {
   if (!canRequestRendererClose({ coordinatedQuit, forceQuitInProgress, quitRequestInFlight }))
     return
+  if (desktopSession?.active) {
+    void desktopSession.closeForAppQuit().then(confirmed => {
+      if (confirmed) requestRendererClose(reason, confirmRunningTasks)
+    })
+    return
+  }
   observeScheduledWakeupQuit({ automatic: false })
   closeTelemetry ??= beginMainFeature('app_close_finished')
   const win = mainWindow
@@ -708,30 +717,12 @@ function requestRendererClose(reason: string, confirmRunningTasks = false): void
 
 // 更新托盘状态
 function updateTrayVisibility(config: AppConfig) {
-  // 根据需求逻辑判断是否应该显示托盘
-  let shouldShowTray = false
-
-  if (config.UI.IfShowTray && config.UI.IfToTray) {
-    // 勾选常驻显示托盘和最小化到托盘，就一直展示托盘
-    shouldShowTray = true
-  } else if (config.UI.IfShowTray && !config.UI.IfToTray) {
-    // 勾选常驻显示托盘但没有最小化到托盘，就一直展示托盘
-    shouldShowTray = true
-  } else if (!config.UI.IfShowTray && config.UI.IfToTray) {
-    // 没有常驻显示托盘但勾选最小化到托盘，有窗口时就只有窗口，最小化后任务栏消失，只有托盘
-    shouldShowTray = !mainWindow || !mainWindow.isVisible()
-  } else {
-    // 没有常驻显示托盘也没有最小化到托盘，托盘一直不展示
-    shouldShowTray = false
-  }
-
-  if (forceTrayVisibleUntilWindowShown) shouldShowTray = true
-
-  // 特殊情况：如果没有窗口显示且没有托盘，强制显示托盘避免程序成为幽灵
-  if (!shouldShowTray && (!mainWindow || !mainWindow.isVisible()) && !tray) {
-    shouldShowTray = true
-    logger.warn('防幽灵机制：强制显示托盘图标')
-  }
+  // 普通最小化保留任务栏入口；隐藏到托盘后必须保留托盘恢复入口。
+  const shouldShowTray =
+    config.UI.IfShowTray ||
+    forceTrayVisibleUntilWindowShown ||
+    !mainWindow ||
+    (!mainWindow.isVisible() && !mainWindow.isMinimized())
 
   if (shouldShowTray && !tray) {
     if (createTray()) logger.info('托盘图标已创建')
@@ -742,6 +733,8 @@ function updateTrayVisibility(config: AppConfig) {
 }
 
 let mainWindow: Electron.BrowserWindow | null = null
+let desktopSession: ReturnType<typeof registerDesktopSession> | undefined
+const mainWindowIcon = path.join(__dirname, '../public/AUTO-MAS.ico')
 let logWindow: Electron.BrowserWindow | null = null
 let virtualDisplayPromptWindow: Electron.BrowserWindow | null = null
 const saveMascotPreferences = (patch: Partial<DesktopMascotHostPreferences>): void => {
@@ -835,7 +828,7 @@ function parseConfigInteger(value: string | undefined, fallback: number): number
  * 打包分发不受影响（由 vite 产出的静态资源在 dist/ 中，正常读取）。
  */
 function assertDevelopmentRuntime(): void {
-  if (!isDevelopmentEnvironment()) return
+  if (app.isPackaged) return
   if (getDevelopmentServerUrl()) return
 
   const message =
@@ -912,7 +905,7 @@ function createWindow() {
     useContentSize: true,
     frame: false,
     titleBarStyle: 'hidden',
-    icon: path.join(__dirname, '../public/AUTO-MAS.ico'),
+    icon: mainWindowIcon,
     autoHideMenuBar: true,
     show: false, // 改为 false，等待页面加载完成后再显示
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#000000' : '#ffffff', // 根据系统主题设置背景色
@@ -920,6 +913,8 @@ function createWindow() {
       additionalArguments: getRendererEnvironmentArguments(),
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
       contextIsolation: true,
       backgroundThrottling: false, // 防止后台节流
     },
@@ -941,9 +936,9 @@ function createWindow() {
 
   // 崩溃时窗口若在托盘里，恢复后保持隐藏，不要自己弹出来打断用户。
   let keepHiddenAfterRecovery = false
-  let hasShownMainWindow = false
-  win.once('show', () => {
-    hasShownMainWindow = true
+  let hasLoadedMainWindow = false
+  win.webContents.once('did-finish-load', () => {
+    hasLoadedMainWindow = true
   })
 
   // 主框架重载或导航后旧确认窗已销毁，撤销等待；同文档路由切换不触发此事件。
@@ -961,8 +956,8 @@ function createWindow() {
       else if (activeQuitPreparation !== null) cancelQuitRequest(activeQuitPreparation)
     },
     onReload: () => {
-      // 崩溃前窗口就在托盘里，重载后继续保持隐藏。
-      keepHiddenAfterRecovery = hasShownMainWindow && !win.isVisible()
+      // 首次加载失败仍按启动偏好恢复；加载后进入托盘的窗口继续保持隐藏。
+      keepHiddenAfterRecovery = hasLoadedMainWindow && !win.isVisible()
     },
   })
 
@@ -970,6 +965,7 @@ function createWindow() {
     typeof beginMainFeature<'renderer_responsiveness_changed'>
   > | null = null
   win.on('unresponsive', () => {
+    desktopSession?.setRendererResponsive(win, false)
     if (!responseIncident) {
       responseIncident = beginMainFeature('renderer_responsiveness_changed')
       beginMainFeature('renderer_responsiveness_changed').finish({
@@ -982,6 +978,7 @@ function createWindow() {
   })
 
   win.on('responsive', () => {
+    desktopSession?.setRendererResponsive(win, true)
     responseIncident?.finish({ state: 'responsive', outcome: 'success' })
     responseIncident = null
     logger.info('渲染进程已恢复响应')
@@ -1014,13 +1011,18 @@ function createWindow() {
       return
     }
 
-    // 仅开机自启动且开启"启动后直接最小化"时才隐藏窗口，手动双击启动始终显示
-    if (!(isAutoStart && config.Start.IfMinimizeDirectly)) {
+    // 沿用旧启动字段保存用户偏好，静默自启始终直接进入托盘。
+    if (
+      isAutoStart &&
+      isInitialStartup &&
+      config.Start.IfMinimizeDirectly &&
+      hideMainWindowToTray()
+    ) {
+      notifyWindowActivity('background')
+      logger.info('静默启动，窗口已进入托盘')
+    } else {
       win.show()
       logger.info('页面加载完成，窗口已显示')
-    } else {
-      notifyWindowActivity('background')
-      logger.info('页面加载完成，窗口保持后台状态')
     }
   })
 
@@ -1093,19 +1095,22 @@ function createWindow() {
   screen.on('display-metrics-changed', handleDisplayConfigurationChanged)
   screen.on('display-removed', handleDisplayConfigurationChanged)
 
-  // 最大化配置
-  if (config.UI.maximized) {
-    win.maximize()
-  }
-
   win.setMenuBarVisibility(false)
   assertDevelopmentRuntime()
   const pageLoadStartedAt = performance.now()
   win.webContents.once('dom-ready', () => recordDesktopStartup('页面 DOM 就绪', pageLoadStartedAt))
   win.once('ready-to-show', () => recordDesktopStartup('窗口可绘制', pageLoadStartedAt))
-  win.webContents.once('did-finish-load', () =>
+  win.webContents.once('did-finish-load', () => {
     recordDesktopStartup('页面加载完成', pageLoadStartedAt)
-  )
+    const checkPageZoom = () => {
+      void promptLowPageZoom(win, config.language).catch(error =>
+        logger.warn('检查或恢复界面缩放失败', error)
+      )
+    }
+    // 静默启动时等到用户打开主窗口，再显示缩放提示。
+    if (win.isVisible()) checkPageZoom()
+    else win.once('show', checkPageZoom)
+  })
   const devServer = getDevelopmentServerUrl()
   if (devServer) {
     logger.info(`加载开发服务器: ${devServer}`)
@@ -1174,13 +1179,6 @@ function createWindow() {
 
   win.on('minimize', () => {
     notifyWindowActivity('background')
-    const currentConfig = loadConfig()
-    if (currentConfig.UI.IfToTray) {
-      win.hide()
-      win.setSkipTaskbar(true)
-      updateTrayVisibility(currentConfig)
-      logger.info('窗口已最小化到托盘，任务栏图标已隐藏')
-    }
   })
 
   win.on('show', () => {
@@ -1196,12 +1194,7 @@ function createWindow() {
 
   win.on('hide', () => {
     notifyWindowActivity('background')
-    const currentConfig = loadConfig()
-    if (currentConfig.UI.IfToTray) {
-      win.setSkipTaskbar(true)
-      logger.info('窗口已隐藏，任务栏图标已隐藏')
-    }
-    updateTrayVisibility(currentConfig)
+    updateTrayVisibility(loadConfig())
   })
 
   // 窗口尺寸/位置变化时防抖保存
@@ -1261,19 +1254,6 @@ function createWindow() {
     // 根据配置初始化托盘
     updateTrayVisibility(currentConfig)
 
-    // 处理启动后直接最小化（仅开机自启动时执行）
-    if (isAutoStart && isInitialStartup && currentConfig.Start.IfMinimizeDirectly) {
-      if (currentConfig.UI.IfToTray) {
-        win.hide()
-        win.setSkipTaskbar(true)
-        logger.info('应用初次启动后直接最小化到托盘')
-      } else {
-        win.minimize()
-        logger.info('应用初次启动后直接最小化')
-      }
-      updateTrayVisibility(currentConfig)
-    }
-
     // 标记初次启动已完成
     isInitialStartup = false
   })
@@ -1300,6 +1280,8 @@ function createLogWindow(file?: LogWindowFile) {
     webPreferences: {
       additionalArguments: getRendererEnvironmentArguments(),
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
     },
@@ -1441,6 +1423,8 @@ function showVirtualDisplayPrompt(payload: VirtualDisplayPromptPayload): void {
     webPreferences: {
       additionalArguments: getRendererEnvironmentArguments(),
       nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      sandbox: true,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
     },
@@ -1542,7 +1526,7 @@ ipcMain.handle(
 )
 
 ipcMain.handle('log:export', async (_event, rawDialogLabels?: unknown) => {
-  return observeDiagnosticExport('log:export', async () => {
+  return observeDiagnosticExport('none', async () => {
     try {
       if (!mainWindow)
         return { success: false, error: '窗口未初始化', errorCode: 'window-unavailable' }
@@ -1578,6 +1562,7 @@ ipcMain.handle('log:export', async (_event, rawDialogLabels?: unknown) => {
       }
 
       const zipPath = result.filePath
+      await flushStartupHardwareLog()
 
       // 与问题包同一套脱敏（日志里的推送密钥、家目录等），但不设大小上限：这里要的就是全部日志
       const zip = new AdmZip()
@@ -1630,148 +1615,104 @@ ipcMain.handle('log:export', async (_event, rawDialogLabels?: unknown) => {
   })
 })
 
-interface IssueReportResult {
-  success: boolean
-  message?: string
-  zipPath?: string
-  error?: string
-}
+ipcMain.handle('specialty:issueReportOptions', async () => {
+  const index = await fetchInstalledIssueReportRules(getLocalApiEndpoint())
+  return Object.fromEntries(
+    [...index].map(([configType, rule]) => [
+      configType,
+      {
+        displayName: rule.displayName,
+        scope: rule.kind === 'framework' ? rule.scope : 'specialty',
+        segmented: rule.kind === 'segmented',
+      },
+    ])
+  )
+})
 
-// scriptId 只有按脚本导出的问题包（MFW）才用，其余导出函数不接这个参数
-function registerIssueReportExporter(
-  ipcChannel: string,
-  title: string,
-  fileNamePrefix: string | ((appRoot: string, scriptId: string) => string),
-  create: (
-    appRoot: string,
-    zipPath: string,
-    scriptId: string
-  ) => IssueReportResult | Promise<IssueReportResult>
-): void {
-  ipcMain.handle(ipcChannel, async (_event, rawScriptId?: unknown, rawDialogLabels?: unknown) => {
-    return observeDiagnosticExport(ipcChannel, async () => {
+ipcMain.handle(
+  'specialty:exportIssueReport',
+  async (_event, target: unknown, labels?: { title?: unknown; zipFilterName?: unknown }) => {
+    const appRoot = getAppRoot()
+    const scriptId =
+      typeof target === 'string'
+        ? target
+        : target &&
+            typeof target === 'object' &&
+            'configType' in target &&
+            typeof target.configType === 'string'
+          ? findCurrentIssueReportScript(appRoot, target.configType)
+          : undefined
+    const configType = scriptId && resolveIssueReportScriptType(appRoot, scriptId)
+    if (!scriptId || !configType) return { success: false, errorCode: 'no-script' }
+
+    return observeDiagnosticExport(diagnosticScriptType(configType), async () => {
       try {
-        if (!mainWindow) return { success: false, error: '窗口未初始化' }
+        if (!mainWindow || mainWindow.isDestroyed())
+          return { success: false, error: '窗口未初始化' }
+        const window = mainWindow
+        const endpoint = getLocalApiEndpoint()
+        const index = await fetchInstalledIssueReportRules(endpoint)
+        const rule = index.get(configType)
+        if (!rule) return { success: false, errorCode: 'unsupported-specialty' }
+        const title =
+          typeof labels?.title === 'string' ? labels.title : `导出 ${rule.displayName} 问题包`
 
-        const scriptId = typeof rawScriptId === 'string' ? rawScriptId : ''
-        const dialogLabels =
-          rawDialogLabels && typeof rawDialogLabels === 'object'
-            ? (rawDialogLabels as { title?: unknown; zipFilterName?: unknown })
+        if (rule.kind === 'segmented')
+          return await openSegmentedIssueReport(endpoint, scriptId, {
+            selectDirectory: async () => {
+              const result = await dialog.showOpenDialog(window, {
+                title,
+                properties: ['openDirectory', 'createDirectory'],
+              })
+              return result.canceled ? null : (result.filePaths[0] ?? null)
+            },
+            openDirectory: directory => shell.openPath(directory),
+          })
+
+        const frameworkTypes = new Set(
+          [...index].filter(([, rule]) => rule.kind === 'framework').map(([type]) => type)
+        )
+        const framework =
+          rule.kind === 'framework'
+            ? resolveFrameworkIssueReport(appRoot, scriptId, rule, frameworkTypes)
             : undefined
-        const appRoot = getAppRoot()
-        const prefix =
-          typeof fileNamePrefix === 'function' ? fileNamePrefix(appRoot, scriptId) : fileNamePrefix
-        const result = await dialog.showSaveDialog(mainWindow, {
-          title: typeof dialogLabels?.title === 'string' ? dialogLabels.title : title,
-          defaultPath: `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.zip`,
+        if (rule.kind === 'framework' && !framework)
+          return { success: false, errorCode: 'no-script' }
+
+        const safeName = rule.displayName.replace(/[\\/:*?"<>|]/g, '_').trim()
+        const prefix = framework?.fileNamePrefix ?? `${safeName}-logs`
+        const date = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+        const result = await dialog.showSaveDialog(window, {
+          title,
+          defaultPath: `${prefix}-${date}.zip`,
           filters: [
             {
-              name:
-                typeof dialogLabels?.zipFilterName === 'string'
-                  ? dialogLabels.zipFilterName
-                  : 'ZIP文件',
+              name: typeof labels?.zipFilterName === 'string' ? labels.zipFilterName : 'ZIP文件',
               extensions: ['zip'],
             },
           ],
         })
-
-        if (result.canceled || !result.filePath) {
-          return { success: false, error: '用户取消' }
+        if (result.canceled || !result.filePath) return { success: false, error: '用户取消' }
+        if (resolveIssueReportScriptType(appRoot, scriptId) !== configType)
+          return { success: false, errorCode: 'no-script' }
+        if (rule.kind === 'framework') {
+          const current = resolveFrameworkIssueReport(appRoot, scriptId, rule, frameworkTypes)
+          return current
+            ? await current.save(result.filePath)
+            : { success: false, errorCode: 'no-script' }
         }
-
-        return await create(appRoot, result.filePath, scriptId)
+        return await createInstallationIssueReport(appRoot, result.filePath, rule)
       } catch (error) {
-        logger.error(`${title}失败:`, error)
+        logger.error('导出专项问题包失败:', error)
         return {
           success: false,
+          errorCode: 'export-failed',
           error: error instanceof Error ? error.message : String(error),
         }
       }
     })
-  })
-}
-
-registerIssueReportExporter(
-  'maa:exportIssueReport',
-  '导出 MAA 问题包',
-  'MAA-logs',
-  createMaaIssueReport
+  }
 )
-ipcMain.handle('maaend:exportIssueReport', async () =>
-  observeDiagnosticExport('maaend:exportIssueReport', async () => {
-    try {
-      if (!mainWindow) return { success: false, error: '窗口未初始化' }
-      return await openMaaEndLogBundles(getLocalApiEndpoint(), {
-        selectDirectory: async () => {
-          const result = await dialog.showOpenDialog(mainWindow!, {
-            title: '选择 MaaEnd 日志保存目录',
-            properties: ['openDirectory', 'createDirectory'],
-          })
-          return result.canceled ? null : (result.filePaths[0] ?? null)
-        },
-        openDirectory: directory => shell.openPath(directory),
-      })
-    } catch (error) {
-      logger.error('打开或保存 MaaEnd 日志失败:', error)
-      return { success: false, error: error instanceof Error ? error.message : String(error) }
-    }
-  })
-)
-registerIssueReportExporter(
-  'okww:exportIssueReport',
-  '导出 OK-WW 问题包',
-  'OK-WW-logs',
-  createOkwwIssueReport
-)
-registerIssueReportExporter(
-  'oknte:exportIssueReport',
-  '导出 OK-NTE 问题包',
-  'OK-NTE-logs',
-  createOkNteIssueReport
-)
-registerIssueReportExporter(
-  'zzzod:exportIssueReport',
-  '导出 ZZZ-OD 问题包',
-  'ZZZ-OD-logs',
-  createZzzOdIssueReport
-)
-registerIssueReportExporter(
-  'whimbox:exportIssueReport',
-  '导出 Whimbox 问题包',
-  'Whimbox-logs',
-  createWhimboxIssueReport
-)
-registerIssueReportExporter(
-  'bettergi:exportIssueReport',
-  '导出 BetterGI 问题包',
-  'BetterGI-logs',
-  createBetterGIIssueReport
-)
-registerIssueReportExporter(
-  'maafw:exportIssueReport',
-  '导出 MFW 问题包',
-  maafwIssueReportFileNamePrefix,
-  createMaaFWIssueReport
-)
-registerIssueReportExporter(
-  'm9a:exportIssueReport',
-  '导出 M9A 问题包',
-  'M9A-logs',
-  createM9AIssueReport
-)
-registerIssueReportExporter(
-  'mss:exportIssueReport',
-  '导出 MSS 问题包',
-  'MSS-logs',
-  createMSSIssueReport
-)
-
-ipcMain.handle('maafw:listIssueReportScripts', (_event, configTypes?: unknown) => {
-  const types = Array.isArray(configTypes)
-    ? configTypes.filter((type): type is string => typeof type === 'string')
-    : []
-  return listMaaFWIssueReportScripts(getAppRoot(), types)
-})
 
 ipcMain.handle('data:backup', async () => {
   return observeDataBackup(async () => {
@@ -1878,9 +1819,6 @@ ipcMain.handle('open-dev-tools', () => {
 // 窗口控制
 ipcMain.handle('window-minimize', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false
-
-  const config = loadConfig()
-  if (config.UI.IfToTray) return hideMainWindowToTray()
 
   mainWindow.minimize()
   return true
@@ -1990,9 +1928,7 @@ ipcMain.on('app-backend-close-observed', (event, request: unknown) => {
   closeTelemetryKind = 'backend'
 })
 
-ipcMain.handle('app-quit', () => {
-  finishCoordinatedQuit()
-})
+ipcMain.handle('app-quit', () => finishCoordinatedQuit())
 
 // renderer 已响应关闭请求，但用户尚未批准退出；保留请求锁，暂停强制清理。
 ipcMain.handle('app-wait-for-quit-confirmation', () => {
@@ -2008,9 +1944,10 @@ ipcMain.handle('app-wait-for-quit-confirmation', () => {
   return true
 })
 
-ipcMain.handle('app-prepare-quit', () => {
+ipcMain.handle('app-prepare-quit', async () => {
   if (coordinatedQuit || forceQuitInProgress) return null
   if (activeQuitPreparation !== null) return activeQuitPreparation
+  if (desktopSession?.active && !(await desktopSession.closeForAppQuit())) return null
   observeScheduledWakeupQuit({ automatic: false })
   closeTelemetry ??= beginMainFeature('app_close_finished')
   clearQuitFallback()
@@ -2076,20 +2013,22 @@ ipcMain.handle('window-is-maximized', () => {
   return mainWindow ? mainWindow.isMaximized() : false
 })
 
-ipcMain.handle('select-folder', async () => {
+ipcMain.handle('select-folder', async (_event, options = {}) => {
   if (!mainWindow) return null
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openDirectory'],
-    title: '选择文件夹',
+    title: options.title ?? '选择文件夹',
+    defaultPath: options.defaultPath,
   })
   return result.canceled ? null : result.filePaths[0]
 })
 
-ipcMain.handle('select-file', async (event, filters = []) => {
+ipcMain.handle('select-file', async (_event, filters = [], options = {}) => {
   if (!mainWindow) return []
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile'],
-    title: '选择文件',
+    title: options.title ?? '选择文件',
+    defaultPath: options.defaultPath,
     filters: filters.length > 0 ? filters : [{ name: '所有文件', extensions: ['*'] }],
   })
   return result.canceled ? [] : result.filePaths
@@ -2212,6 +2151,19 @@ ipcMain.handle('save-config', (event, patch, defaults) => {
     const appRoot = getAppRoot()
     const configDir = path.join(appRoot, 'config')
     const configPath = path.join(configDir, 'frontend_config.json')
+
+    if (patch?.upgradeBackup) {
+      const { enabled } = patch.upgradeBackup
+      patch = {
+        ...patch,
+        upgradeBackup: {
+          ...loadConfig().upgradeBackup,
+          ...(typeof enabled === 'boolean' ? { enabled } : {}),
+        },
+      }
+    }
+    if (defaults?.upgradeBackup)
+      defaults = { ...defaults, upgradeBackup: loadConfig().upgradeBackup ?? { enabled: true } }
 
     const config = patchConfigFile(configPath, patch, defaults) as AppConfig
     logger.info(`配置已保存到: ${configPath}`)
@@ -2363,7 +2315,7 @@ ipcMain.handle('sync-backend-config', async (event, backendSettings) => {
   }
 })
 
-ipcMain.handle('load-config', async () => {
+ipcMain.handle('load-config', async (_event, strict?: boolean) => {
   try {
     const appRoot = getAppRoot()
     const configPath = path.join(appRoot, 'config', 'frontend_config.json')
@@ -2375,8 +2327,9 @@ ipcMain.handle('load-config', async () => {
     }
 
     return null
-  } catch {
+  } catch (error) {
     logger.error('加载配置文件失败')
+    if (strict === true) throw error
     return null
   }
 })
@@ -2424,8 +2377,11 @@ ipcMain.handle('set-initialized-version', async (_event, version: string) => {
 ipcMain.handle('get-runtime-launch-mode', () => resolveRuntimeLaunchModeDetail())
 
 // 应用生命周期
-// 在沙箱环境下运行会导致无法启动子进程，强制禁用沙箱
-app.commandLine.appendSwitch('no-sandbox')
+// Windows 上部分环境（安全软件等）会让沙箱渲染进程起不来（launch-failed, exitCode=18），
+// 窗口白屏打不开，所以 Windows 仍全局禁用沙箱；Linux 不能加这个开关，见 #1989。
+if (process.platform === 'win32') {
+  app.commandLine.appendSwitch('no-sandbox')
+}
 
 app.on('second-instance', (_event, argv) => {
   if (keepAwakeForScheduledWakeup(argv)) return
@@ -2462,10 +2418,38 @@ app.on('before-quit', event => {
   requestRendererClose('Electron before-quit')
 })
 
+if (process.platform === 'win32') {
+  // Chromium 的 DirectComposition 会覆盖嵌在同一 HWND 内的 RDP ActiveX 画面。
+  app.commandLine.appendSwitch('disable-direct-composition')
+}
+
 app.whenReady().then(async () => {
+  // 在 Electron 就绪后启动桌面运行能力、注册各业务 IPC 与更新服务，并创建应用窗口。
+  desktopSession = registerDesktopSession(
+    () => mainWindow,
+    mainWindowIcon,
+    () => loadConfig().language,
+    {
+      completed: () => loadConfig().desktopSessionLoginCompleted === true,
+      markCompleted: () => {
+        patchConfigFile(path.join(getAppRoot(), 'config', 'frontend_config.json'), {
+          desktopSessionLoginCompleted: true,
+        })
+      },
+    },
+    () => {
+      const config = loadConfig()
+      return { mode: config.desktopSessionMode, resolution: config.desktopSessionResolution }
+    }
+  )
   keepAwakeForScheduledWakeup(process.argv)
   recordDesktopStartup('Electron 就绪')
   const startupConfig = loadConfig()
+  const updateRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : getAppRoot()
+  refreshAnalyticsPreference()
+  setupStartupHardware(startupProbeConfig, () => analyticsService.getContext())
+  const desktopUpdatesEnabled = process.platform !== 'darwin' && !getDeveloperBackendRepo()
+  if (desktopUpdatesEnabled) await recoverUpdateMaterials(updateRoot)
   void startDesktopStartup({
     version: app.getVersion(),
     initializedVersion:
@@ -2474,12 +2458,36 @@ app.whenReady().then(async () => {
         : undefined,
     autoUpdate: startupConfig.Update.IfAutoUpdate,
   }).then(result => {
-    if (!result.success) logger.warn(`桌面启动未完成: ${result.error ?? result.code}`)
+    if (!result.success) {
+      const attempt = localStartupAttempt()
+      attempt?.logResult(
+        'desktop',
+        result.code === 'OPERATION_CANCELLED' ? 'cancelled' : 'failure',
+        result.code?.match(/^[A-Z_]{1,64}$/) ? result.code : 'unknown'
+      )
+      attempt?.stop()
+      logger.warn(`桌面启动未完成: ${result.error ?? result.code}`)
+    }
   })
   const handlersStartedAt = performance.now()
   registerAnalyticsHandlers(() => mainWindow)
   registerFluxdownInstallHandlers(() => mainWindow, getLocalApiEndpoint)
-  refreshAnalyticsPreference()
+  registerUpgradeBackupHandlers(
+    () => mainWindow,
+    getLocalApiEndpoint,
+    () => resolveUpgradeBackupVersion(resolveRuntimeLaunchModeDetail().mode) !== undefined
+  )
+  registerAppUpdateHandlers({
+    installRoot: updateRoot,
+    updatesEnabled: desktopUpdatesEnabled,
+    window: () => mainWindow,
+    backendUrl: getLocalApiEndpoint,
+    backend: getBackendService,
+    ownsBackend: () =>
+      /* 向更新服务报告当前应用是否拥有后端进程，以限制需要停机的更新操作。 */ getBackendOwnership() ===
+      'owned',
+    quit: finishCoordinatedQuit,
+  })
   analyticsService.recordAppStarted({
     launch_kind: isScheduledWakeup ? 'scheduled_wakeup' : isAutoStart ? 'auto_start' : 'manual',
     runtime_mode:
@@ -2500,9 +2508,7 @@ app.whenReady().then(async () => {
   desktopMascot.mount()
   logger.info('外观包处理器已注册')
 
-  // 注册 OK-WW 与鸣潮安装路径发现处理器
-  registerOkwwPathDiscoveryHandlers()
-  logger.info('OK-WW 路径发现处理器已注册')
+  registerMysteryHandlers()
 
   registerStopAllTasksShortcut()
 
@@ -2538,5 +2544,8 @@ app.on('window-all-closed', () => {
 })
 
 app.on('activate', () => {
+  if (coordinatedQuit || forceQuitInProgress || quitRequestInFlight) return
   if (mainWindow === null) createWindow()
+  else if (process.platform === 'darwin' && (!mainWindow.isVisible() || mainWindow.isMinimized()))
+    showMainWindow()
 })

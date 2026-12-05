@@ -1,3 +1,4 @@
+import * as fs from 'fs'
 import * as path from 'path'
 import type { MascotDefinition as AppearanceMascot } from '../../src/types/mascotPack'
 import {
@@ -9,17 +10,22 @@ import {
   assertString,
   fail,
   type LoadedAssetPackage,
+  type PackageErrorCode,
 } from './assetPackageService'
 import { normalizeMascot, validateMascotAssets } from './mascotManifest'
+import { getImageDimensions, type ImageDimensions } from './imageDimensions'
+import { getLogger } from './logger'
 export {
   ASSET_PACKAGE_LIMITS as APPEARANCE_LIMITS,
   AssetPackageError as AppearanceError,
 } from './assetPackageService'
 
 type AppearanceMode = 'light' | 'dark'
-const APPEARANCE_MENU_ICON_KEYS = [
+/** 须与 src/types/appearance.ts 的同名清单一致，否则包里声明的菜单图标会被当作未知键拒收。 */
+export const APPEARANCE_MENU_ICON_KEYS = [
   'home',
   'scripts',
+  'plugins',
   'plans',
   'emulators',
   'queue',
@@ -46,6 +52,7 @@ interface AppearanceCursor {
 type AppearanceCursors = Partial<Record<AppearanceCursorKey, AppearanceCursor>>
 interface AppearanceTokens {
   colorPrimary: string
+  colorSecondary?: string
   colorPageTitle?: string
   colorBgLayout?: string
   colorBgContainer?: string
@@ -90,11 +97,12 @@ interface InstalledAppearance extends AppearanceManifest {
 interface AppearanceImportResult {
   success: boolean
   appearance?: InstalledAppearance
-  code?: 'INVALID_PACKAGE' | 'INVALID_ANIMATION' | 'DUPLICATE_ID' | 'IMPORT_FAILED' | 'UNSUPPORTED'
+  code?: PackageErrorCode
   error?: string
   existing?: InstalledAppearance
 }
 
+const logger = getLogger('外观包')
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
 const APPEARANCE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|clock\$|com[1-9]|lpt[1-9])(?:\..*)?$/i
@@ -138,6 +146,7 @@ function normalizeManifest(value: unknown): AppearanceManifest {
 
   const tokens: AppearanceTokens = {
     colorPrimary,
+    colorSecondary: assertOptionalHex(rawTokens.colorSecondary, 'tokens.colorSecondary'),
     colorPageTitle: assertOptionalHex(rawTokens.colorPageTitle, 'tokens.colorPageTitle'),
     colorBgLayout: assertOptionalHex(rawTokens.colorBgLayout, 'tokens.colorBgLayout'),
     colorBgContainer: assertOptionalHex(rawTokens.colorBgContainer, 'tokens.colorBgContainer'),
@@ -181,8 +190,10 @@ function normalizeMenuIcons(value: unknown): AppearanceMenuIcons | undefined {
   const raw = assertPlainObject(value, 'menuIcons')
   const menuIcons: AppearanceMenuIcons = {}
   for (const [key, assetPath] of Object.entries(raw)) {
+    // 新版外观包可能声明本客户端还没有的菜单项：跳过该键，不拒收整包；该项按 default、内置图标兜底。
     if (key !== 'default' && !(APPEARANCE_MENU_ICON_KEYS as readonly string[]).includes(key)) {
-      fail(`menuIcons 包含未知菜单键: ${key}`)
+      logger.warn(`外观包 menuIcons 含本版本不认识的菜单键，已忽略: ${key}`)
+      continue
     }
     menuIcons[key as keyof AppearanceMenuIcons] = assertAssetPath(assetPath, true)
   }
@@ -333,32 +344,80 @@ export const getAppearanceRoot = (userDataPath: string): string => store.root(us
 export const validateAppearanceManifest = normalizeManifest
 export const readAppearancePackage = (zipPath: string) => store.readArchive(zipPath)
 
-/** 与安装共用校验，只读预览，不写用户目录。 */
-export function inspectAppearancePackage(zipPath: string): {
+/** 与安装共用校验，只读预览并构建内存试穿沙盒所需资产（不含桌宠帧），不写用户目录。 */
+export async function inspectAppearancePackage(zipPath: string): Promise<{
   manifest: AppearanceManifest
   previewUrl?: string
-} {
-  const { manifest, files } = store.readArchive(zipPath)
-  const preview = files.find(file => file.path.toLowerCase() === manifest.preview?.toLowerCase())
-  return {
-    manifest,
-    ...(preview
-      ? { previewUrl: `data:${preview.mime};base64,${preview.data.toString('base64')}` }
-      : {}),
+  previewDimensions?: ImageDimensions
+  tryOnAppearance: InstalledAppearance
+}> {
+  const pack = await store.readArchive(zipPath)
+  try {
+    const { manifest, files } = pack
+    const fileMap = new Map(files.map(file => [file.path.toLowerCase(), file]))
+    const toDataUrl = (assetPath: string | undefined): string | undefined => {
+      if (!assetPath) return undefined
+      const matched = fileMap.get(assetPath.toLowerCase())
+      if (!matched) return undefined
+      return `data:${matched.mime};base64,${fs.readFileSync(matched.source).toString('base64')}`
+    }
+
+    const previewFile = manifest.preview ? fileMap.get(manifest.preview.toLowerCase()) : undefined
+    const previewBuffer = previewFile ? fs.readFileSync(previewFile.source) : undefined
+    const previewUrl =
+      previewFile && previewBuffer
+        ? `data:${previewFile.mime};base64,${previewBuffer.toString('base64')}`
+        : undefined
+    const previewDimensions = previewBuffer
+      ? (getImageDimensions(previewBuffer) ?? undefined)
+      : undefined
+
+    const menuIconUrls: AppearanceMenuIcons = {}
+    for (const [key, assetPath] of Object.entries(manifest.menuIcons ?? {})) {
+      const url = toDataUrl(assetPath)
+      if (url) menuIconUrls[key as keyof AppearanceMenuIcons] = url
+    }
+    const cursorUrls: Partial<Record<AppearanceCursorKey, string>> = {}
+    for (const [key, cursor] of Object.entries(manifest.cursors ?? {})) {
+      const url = toDataUrl(cursor.path)
+      if (url) cursorUrls[key as AppearanceCursorKey] = url
+    }
+    const backgroundUrl = toDataUrl(manifest.background?.path)
+
+    const tryOnAppearance: InstalledAppearance = {
+      ...manifest,
+      ...(previewUrl ? { previewUrl } : {}),
+      ...(backgroundUrl ? { backgroundUrl } : {}),
+      ...(manifest.menuIcons ? { menuIconUrls } : {}),
+      ...(manifest.cursors ? { cursorUrls } : {}),
+    }
+
+    return {
+      manifest,
+      ...(previewUrl ? { previewUrl } : {}),
+      ...(previewDimensions ? { previewDimensions } : {}),
+      tryOnAppearance,
+    }
+  } finally {
+    await fs.promises.rm(pack.directory, { recursive: true, force: true })
   }
 }
 
-export function importAppearancePackage(
+export async function importAppearancePackage(
   userDataPath: string,
   zipPath: string,
   replace = false
-): AppearanceImportResult {
+): Promise<AppearanceImportResult> {
   try {
-    const { item, existing, ...result } = store.install(
-      userDataPath,
-      store.readArchive(zipPath),
-      replace
-    )
+    const root = store.root(userDataPath)
+    const pack = await store.readArchive(zipPath, root)
+    let installed: ReturnType<typeof store.install>
+    try {
+      installed = store.install(userDataPath, pack, replace)
+    } finally {
+      await fs.promises.rm(pack.directory, { recursive: true, force: true })
+    }
+    const { item, existing, ...result } = installed
     return {
       ...result,
       ...(item ? { appearance: serializeAppearance(item) } : {}),

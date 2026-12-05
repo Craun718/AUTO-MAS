@@ -1,21 +1,26 @@
 import { isDevelopmentEnvironment as isDev, managesBackendProcess } from '@/utils/environment'
-import { createRouter, createWebHashHistory, type LocationQueryRaw } from 'vue-router'
+import {
+  createRouter,
+  createWebHashHistory,
+  type LocationQueryRaw,
+  type RouteRecordRaw,
+  type RouteLocation,
+} from 'vue-router'
 import { useAppInitialization } from '@/composables/useAppInitialization'
 import { getInitializationDecision } from '@/utils/initializationDecision'
 import { startSkippedInitializationStartup } from '@/utils/skippedInitializationStartup'
-import { MAAFW_FLAVORS } from '@/composables/useMaaFWFlavor'
-import { buildMaaFWRoutes } from './maafwFlavorRoutes'
-import { buildScriptEditorRoutes, MAA_CULTIVATE_ROUTE } from './scriptEditorRoutes'
+import {
+  buildScriptEditorRoutes,
+  genericEditorRoutes,
+  hasBuiltinScriptEditor,
+  pluginEditorRedirects,
+  resolveScriptPanelRoute,
+} from './scriptEditorRoutes'
 import { registerRouterAnalytics } from './analytics'
 import { measureStartup } from '@/utils/startupTiming'
+import { translate as t } from '@/i18n'
+import { fetchScriptCapabilities } from '@/composables/useScriptCapabilities'
 const logger = window.electronAPI.getLogger('路由管理')
-
-// MaaFW 与各特调的路由（每个类型：脚本编辑 / 引导 / 加用户 / 编辑用户）按特调注册表生成；
-// 组件都是页面宿主：按脚本实际类型选页面，后缀与类型不符的地址由它纠正
-const maafwRoutes = buildMaaFWRoutes(
-  MAAFW_FLAVORS,
-  () => import('../views/EditView/MaaFWFlavor/MaaFWPageHost.vue')
-)
 
 // 异步按需加载调度中心，避免弹窗窗口提前执行相关逻辑
 const SchedulerView = () => import('../views/scheduler/index.vue')
@@ -48,7 +53,43 @@ const devRoutes =
       ]
     : []
 
-const routes = [
+// 插件中心三个页签共用一个外壳；viewKey 相同，切换页签时外壳实例与进行中的安装不被重建。
+const PluginCenterView = () => import('@/views/pluginCenter/PluginsView.vue')
+const PLUGIN_CENTER_VIEW_KEY = 'plugin-center'
+
+declare module 'vue-router' {
+  interface RouteMeta {
+    /** 同值的路由在内容区复用同一页面实例；缺省按路径区分。 */
+    viewKey?: string
+  }
+}
+
+const routes: RouteRecordRaw[] = [
+  {
+    path: '/plugins',
+    name: 'Plugins',
+    component: PluginCenterView,
+    meta: { title: '插件', viewKey: PLUGIN_CENTER_VIEW_KEY },
+  },
+  {
+    path: '/plugins/market',
+    name: 'PluginMarket',
+    component: PluginCenterView,
+    meta: { title: '插件市场', viewKey: PLUGIN_CENTER_VIEW_KEY },
+  },
+  {
+    path: '/plugins/updates',
+    name: 'PluginUpdates',
+    component: PluginCenterView,
+    meta: { title: '插件更新', viewKey: PLUGIN_CENTER_VIEW_KEY },
+  },
+  {
+    path: '/plugins/:pluginId/settings',
+    name: 'PluginSettings',
+    component: () =>
+      /* 进入插件配置路由时按需加载声明式设置页面。 */ import('@/views/pluginCenter/PluginSettingsPage.vue'),
+    meta: { title: '插件设置' },
+  },
   {
     path: '/tools',
     name: 'Tools',
@@ -78,16 +119,25 @@ const routes = [
     meta: { title: '脚本管理' },
   },
   ...buildScriptEditorRoutes(),
-  ...maafwRoutes.script,
-  ...maafwRoutes.setup,
-  ...maafwRoutes.userAdd,
-  ...maafwRoutes.userEdit,
-  MAA_CULTIVATE_ROUTE,
+  ...genericEditorRoutes,
+  ...pluginEditorRedirects,
   {
     path: '/plans/:planId/oknte/:day',
-    name: 'OkNtePlanDetail',
-    component: () => import('@/views/plan/OkNtePlanDetail.vue'),
-    meta: { title: 'core.plan.oknte.detail' },
+    redirect: to => ({
+      name: 'Plans',
+      params: {},
+      query: { ...to.query, planId: to.params.planId, day: to.params.day },
+    }),
+  },
+  {
+    path: '/plans/:planId/okww/:day',
+    name: 'OkwwPlanDetail',
+    redirect: (to: RouteLocation) => ({
+      name: 'Plans',
+      params: {},
+      query: { ...to.query, planId: to.params.planId, day: to.params.day },
+    }),
+    meta: { title: '计划管理' },
   },
   {
     path: '/plans',
@@ -96,10 +146,10 @@ const routes = [
     meta: { title: '计划管理' },
   },
   {
-    path: '/emulators',
-    name: 'Emulators',
-    component: () => import('../views/Emulator.vue'),
-    meta: { title: '模拟器管理' },
+    path: '/games',
+    name: 'Games',
+    component: () => import('../views/games/index.vue'),
+    meta: { title: '游戏管理' },
   },
   {
     path: '/queue',
@@ -188,6 +238,17 @@ const routes = [
     name: 'VirtualDisplayPrompt',
     component: () => import('../views/VirtualDisplayPrompt.vue'),
     meta: { title: '虚拟显示器', skipGuard: true },
+  },
+  {
+    path: '/desktop-session',
+    name: 'DesktopSession',
+    component: () => import('../views/desktopSession/DesktopSessionWindow.vue'),
+    meta: {
+      get title() {
+        return t('bootstrap.desktopSession.title')
+      },
+      skipGuard: true,
+    },
   },
 ]
 
@@ -278,6 +339,27 @@ router.beforeEach(async (to, from, next) => {
   }
 
   next()
+})
+
+// 编辑入口按页面绑定选择编辑器；插件直达地址也须检查当前能力。
+router.beforeEach(async to => {
+  const type = to.meta.scriptType ?? to.params.scriptType
+  if (typeof type !== 'string') return
+  try {
+    const editor = await resolveScriptPanelRoute(to, router, type)
+    if (editor) return editor
+  } catch (error) {
+    logger.warn(`读取 ${type} 插件面板失败: ${String(error)}`)
+  }
+  // 随宿主提供的编辑器可以直接打开；独立插件路由检查当前能力。
+  if (hasBuiltinScriptEditor(type)) return
+  try {
+    const types = await fetchScriptCapabilities()
+    if (types.includes(type)) return
+  } catch (error) {
+    logger.warn(`读取 ${type} 插件能力失败: ${String(error)}`)
+  }
+  return { path: '/plugins/market' }
 })
 
 export function navigateTo(

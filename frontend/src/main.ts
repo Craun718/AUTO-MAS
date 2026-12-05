@@ -3,7 +3,7 @@ import { createApp, nextTick, watch } from 'vue'
 import { createPinia } from 'pinia'
 import { VueQueryPlugin } from '@tanstack/vue-query'
 import App from './App.vue'
-import NoData from '@/components/NoData.vue'
+import NoData from '@/components/ui/NoData.vue'
 import router from './router/index.ts'
 import { OpenAPI } from '@/api'
 import { configureLocalMonaco } from '@/utils/monaco'
@@ -17,10 +17,12 @@ import { useTheme } from '@/composables/useTheme'
 import { useAppInitialization } from '@/composables/useAppInitialization'
 import { queryClient } from '@/services/queryClient'
 import { finishStartupStage, measureStartup } from '@/utils/startupTiming'
+import { installPluginHostRuntime } from '@/host/installHostRuntime'
 
 import Antd, { message } from 'ant-design-vue'
 import 'ant-design-vue/dist/reset.css'
 import '@/styles/scrollbar.css'
+import '@/styles/sliders.css'
 import '@/styles/formSection.css'
 import '@/styles/pageTokens.css'
 import '@/styles/pageTitle.css'
@@ -99,6 +101,7 @@ app.use(VueQueryPlugin, { queryClient })
 app.use(Antd)
 app.component('NoData', NoData)
 app.use(i18n)
+installPluginHostRuntime()
 
 // Pinia 先就绪，常驻订阅仍早于路由首次进入时建立的主 WebSocket 连接。
 bootstrapRealtimeResidents()

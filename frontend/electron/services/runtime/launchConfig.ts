@@ -1,4 +1,4 @@
-import { isDevelopmentEnvironment } from '../instanceConfig'
+import { getDeveloperBackendRepo, isDevelopmentEnvironment } from '../instanceConfig'
 /**
  * Runtime 启动模式与可执行文件定位。
  *
@@ -8,6 +8,7 @@ import { isDevelopmentEnvironment } from '../instanceConfig'
 
 import { app } from 'electron'
 import * as fs from 'fs'
+import * as os from 'node:os'
 import * as path from 'path'
 
 import { getLogger } from '../logger'
@@ -55,6 +56,8 @@ export interface RuntimeLaunchConfig {
   appRoot: string
   /** `development` 模式传给 `--repo`（源码根）；`managed` 模式不传。 */
   repo?: string
+  /** 显式开发入口复用 appRoot 的受管 venv。 */
+  reuseManagedEnvironment?: boolean
   /**
    * 用户数据根，即传入 `resolveRuntimeLaunchConfig` 的 `getAppRoot()`：`config/Config.json`、
    * `config/frontend_config.json` 等都在它下面。凡是读用户配置的地方一律用它，不用 `appRoot`。
@@ -73,6 +76,8 @@ function resolveBuildDefaultLaunchMode(): RuntimeLaunchMode {
 
 /** 环境变量可覆盖构建默认值；存量界面设置不再参与启动模式判定。 */
 export function resolveRuntimeLaunchModeDetail(): RuntimeLaunchModeResolution {
+  // 显式源码路径拥有环境所有权；不能再让 managed 更新/修复这个目录。
+  if (getDeveloperBackendRepo()) return { mode: 'development', source: 'env' }
   const rawEnv = process.env[RUNTIME_MODE_ENV]
   if (rawEnv !== undefined && rawEnv.trim() !== '') {
     const normalizedEnv = rawEnv.trim().toLowerCase()
@@ -150,6 +155,12 @@ export function resolveRuntimeExecutable(): string | null {
     logger.warn(`${RUNTIME_EXE_ENV} 指向的文件不存在：${configured}`)
   }
 
+  if (process.platform === 'darwin' && app?.isPackaged === false) {
+    if (process.arch !== 'arm64' || configured) return null
+    const local = path.join(os.homedir(), '.local', 'bin', 'auto-mas-runtime')
+    return isExistingFile(local) ? local : null
+  }
+
   // 非 Electron 环境（单元测试）下 resourcesPath 不存在。
   const resourcesPath = typeof process.resourcesPath === 'string' ? process.resourcesPath : ''
   if (resourcesPath) {
@@ -181,6 +192,9 @@ export const RUNTIME_DEVELOPMENT_ROOT_DIRNAME = 'auto-mas-runtime'
  * （`backendService`）在首次使用前创建。
  */
 export function resolveDevelopmentRuntimeRoot(dataRoot: string): string {
+  const configured = process.env.AUTO_MAS_BACKEND_RUNTIME_ROOT?.trim()
+  if (getDeveloperBackendRepo() && configured) return path.resolve(configured)
+  if (getDeveloperBackendRepo() && app?.isPackaged) return path.dirname(app.getPath('exe'))
   if (typeof app?.getPath === 'function') {
     return path.join(app.getPath('userData'), RUNTIME_DEVELOPMENT_ROOT_DIRNAME)
   }
@@ -195,23 +209,32 @@ export function resolveDevelopmentRuntimeRoot(dataRoot: string): string {
  * `development` 模式下它是开发者跑的这份源码检出，作为 `--repo` 传给 Runtime，而 Runtime 根目录
  * 另取仓外位置（见 `resolveDevelopmentRuntimeRoot`）。
  */
-export function resolveRuntimeLaunchConfig(appRoot: string): RuntimeLaunchConfig {
+export function resolveRuntimeDirectories(
+  appRoot: string
+): Omit<RuntimeLaunchConfig, 'runtimePath'> {
   const mode = resolveRuntimeLaunchMode()
   if (mode === 'development') {
+    const developerRepo = getDeveloperBackendRepo()
     return {
       mode,
-      runtimePath: resolveRuntimeExecutable(),
       appRoot: resolveDevelopmentRuntimeRoot(appRoot),
-      repo: appRoot,
-      dataRoot: appRoot,
+      repo: developerRepo ?? appRoot,
+      dataRoot: developerRepo ?? appRoot,
+      reuseManagedEnvironment:
+        !!developerRepo &&
+        (!!app?.isPackaged ||
+          (process.platform !== 'darwin' && !!process.env.AUTO_MAS_BACKEND_RUNTIME_ROOT?.trim())),
     }
   }
 
   return {
     mode,
-    runtimePath: resolveRuntimeExecutable(),
     appRoot,
     repo: undefined,
     dataRoot: appRoot,
   }
+}
+
+export function resolveRuntimeLaunchConfig(appRoot: string): RuntimeLaunchConfig {
+  return { ...resolveRuntimeDirectories(appRoot), runtimePath: resolveRuntimeExecutable() }
 }

@@ -50,7 +50,7 @@ T = TypeVar("T")
 # 操作与标签过滤在 fastapi-mcp 0.4.0 中取并集，因此只用操作白名单。
 # 保留既有工具名；删除、清理、发布、登录和应用更新接口不自动暴露。
 MCP_INCLUDED_OPERATIONS = (
-    # 通用配置、MaaEnd 动态选项与试运行
+    # 通用配置与试运行
     "add_script_api_scripts_add_post",
     "get_script_api_scripts_get_post",
     "update_script_api_scripts_update_post",
@@ -58,13 +58,10 @@ MCP_INCLUDED_OPERATIONS = (
     "get_user_api_scripts_user_get_post",
     "update_user_api_scripts_user_update_post",
     "import_script_config_file_api_scripts_config_import_post",
-    "get_maafw_embedded_status_api_scripts_maafw_embedded_status_post",
-    "reimport_maafw_embedded_api_scripts_maafw_embedded_reimport_post",
-    "get_maaend_options_api_scripts_maaend_options_post",
-    "get_stage_combox_api_info_combox_stage_post",
     "get_plan_combox_api_info_combox_plan_post",
-    "get_emulator_combox_api_info_combox_emulator_post",
-    "get_emulator_devices_combox_api_info_combox_emulator_devices_post",
+    "game_types_api_games_types_post",
+    "get_games_api_games_get_post",
+    "game_binding_options_api_games_binding_options_post",
     "add_plan_api_plan_add_post",
     "get_plan_api_plan_get_post",
     "update_plan_api_plan_update_post",
@@ -86,106 +83,120 @@ MCP_INCLUDED_OPERATIONS = (
     # 只读历史记录与编号详情，用于核对已结束的运行。
     "search_history_api_history_search_post",
     "get_history_detail_api_history_detail_post",
-    # MAA 基建选项
-    "get_user_combox_infrastructure_api_scripts_user_combox_infrastructure_post",
-    "get_infrast_plan_select_api_scripts_user_infrastructure_plan_select_get_post",
-    "set_infrast_plan_select_api_scripts_user_infrastructure_plan_select_post",
-    # MFW / M9A / MSS 项目与外壳配置
-    "preview_maafw_interface_api_scripts_maafw_preview_post",
-    "list_maafw_shell_instances_api_scripts_maafw_shell_instances_post",
-    "import_maafw_shell_instances_api_scripts_maafw_shell_instances_import_post",
-    "resolve_maafw_game_package_api_scripts_maafw_game_package_post",
-    # HSR 引擎能力、托管配置和动态选项
-    "get_hsr_capabilities_api_api_scripts_hsr_capabilities_get",
-    "get_hsr_managed_config_api_api_scripts_hsr_managed_config_get",
-    "get_hsr_stage_options_api_api_scripts_hsr_stage_options_get",
-    "get_hsr_sra_profiles_api_api_scripts_hsr_sra_profiles_get",
-    # BetterGI 任务来源、配置组与设置
-    "get_bettergi_game_info_api_api_scripts_bettergi_game_info_get",
-    "get_bettergi_strategies_api_api_scripts_bettergi_strategies_get",
-    "get_bettergi_custom_groups_api_api_scripts_bettergi_one_dragon_custom_groups_get",
-    "get_bettergi_one_dragon_configs_api_api_scripts_bettergi_one_dragon_configs_get",
-    "get_bettergi_js_scripts_api_api_scripts_bettergi_js_scripts_get",
-    "get_bettergi_key_mouse_scripts_api_api_scripts_bettergi_key_mouse_scripts_get",
-    "get_bettergi_script_groups_api_api_scripts_bettergi_script_groups_get",
-    "get_bettergi_script_group_detail_api_api_scripts_bettergi_script_group_detail_get",
-    "get_bettergi_script_settings_ui_api_api_scripts_bettergi_script_settings_ui_get",
-    "get_bettergi_script_readme_api_api_scripts_bettergi_script_readme_get",
-    "get_bettergi_auto_pathing_tree_api_api_scripts_bettergi_auto_pathing_tree_get",
-    "get_bettergi_one_dragon_settings_api_api_scripts_bettergi_one_dragon_settings_get",
-    "save_bettergi_one_dragon_settings_api_api_scripts_bettergi_one_dragon_settings_post",
-    "save_bettergi_script_group_api_api_scripts_bettergi_script_group_save_post",
-    "set_one_dragon_plan_step_enabled_api_scripts_bettergi_one_dragon_plan_step_enabled_post",
-    # ZZZ-OD 实例、任务和原生配置
-    "get_zzzod_instances_api_api_scripts_zzzod_instances_get",
-    "add_zzzod_instance_api_api_scripts_zzzod_instances_add_post",
-    "rename_zzzod_instance_api_api_scripts_zzzod_instances_rename_post",
-    "set_zzzod_instance_active_in_od_api_api_scripts_zzzod_instances_active_in_od_post",
-    "set_zzzod_active_instance_api_api_scripts_zzzod_instances_set_active_post",
-    "set_zzzod_instance_force_login_api_api_scripts_zzzod_instances_force_login_post",
-    "set_zzzod_instance_run_mode_api_api_scripts_zzzod_instances_run_mode_post",
-    "get_zzzod_teams_api_api_scripts_zzzod_teams_get",
-    "save_zzzod_teams_api_api_scripts_zzzod_teams_save_post",
-    "get_zzzod_catalog_api_api_scripts_zzzod_catalog_get",
-    "get_zzzod_app_config_api_api_scripts_zzzod_app_config_get",
-    "get_zzzod_task_options_api_api_scripts_zzzod_options_get",
-    "save_zzzod_app_config_api_api_scripts_zzzod_app_config_save_post",
-    "get_zzzod_native_config_api_api_scripts_zzzod_native_config_get",
-    "save_zzzod_native_config_api_api_scripts_zzzod_native_config_save_post",
-    "get_zzzod_launchers_api_api_scripts_zzzod_launchers_get",
-    "import_zzzod_config_api_api_scripts_zzzod_import_post",
-    # BAAH 原生配置名称
-    "get_baah_config_names_api_api_scripts_baah_config_names_get",
-    # 奇想盒任务目录
-    "get_whimbox_task_catalog_api_api_scripts_whimbox_task_catalog_get",
-    # OK-NTE 配置字段与批量编辑
-    "get_oknte_configs_list_api_scripts_oknte_configs_list_post",
-    "batch_update_oknte_configs_api_scripts_oknte_configs_batch_update_post",
 )
 
 
-def _patch_fastapi_mcp_ref_recursion(max_depth: int = 96) -> None:
-    """给 fastapi_mcp 的 $ref 解析加递归深度上限。
+def _declared_tool_routes(app: FastAPI) -> tuple[APIRoute, ...]:
+    return tuple(
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        and route.include_in_schema
+        and (route.openapi_extra or {}).get("x-auto-mas-mcp") is True
+    )
 
-    库实现（openapi.utils.resolve_schema_references）在模型互相
-    $ref 引用时会无限展开（A→B→A…），递归 ~1000 层即 RecursionError，
-    导致 MCP 挂载失败。
-    这里以相同逻辑但带深度上限的实现替换；超限的 $ref 原样保留，
-    仅影响 MCP 工具 schema 的展示完整度，不再炸初始化。
-    需同时替换 utils 与 convert 两处按名绑定的引用。
+
+def included_operations(app: FastAPI) -> tuple[str, ...]:
+    """合并宿主白名单与当前挂载插件明确声明的工具，不自动暴露其他插件 API。"""
+    return (
+        *MCP_INCLUDED_OPERATIONS,
+        *(
+            route.operation_id or route.unique_id
+            for route in _declared_tool_routes(app)
+        ),
+    )
+
+
+def _tool_schema_app(app: FastAPI) -> FastAPI:
+    """在事件循环内截取当前路由，供线程生成工具定义。"""
+    operations = set(included_operations(app))
+    schema_app = FastAPI(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        openapi_url=None,
+        routes=[
+            route
+            for route in app.routes
+            if isinstance(route, APIRoute)
+            and (route.operation_id or route.unique_id) in operations
+        ],
+    )
+    schema_app.openapi_version = app.openapi_version
+    return schema_app
+
+
+def _patch_fastapi_mcp_schema_references() -> None:
+    """展开非递归引用，递归处保留 $ref，随后迁入工具自己的 $defs。
+
+    fastapi-mcp 0.4.0 会无限展开递归模型；按深度截断仍可能超过
+    Pydantic 的序列化上限。按当前引用链停止展开，不限制参数本身的层数。
+    需同时替换 utils 与 convert 两处按名绑定的引用；上游支持递归后可移除。
     """
     import fastapi_mcp.openapi.convert as _fm_convert
     from fastapi_mcp.openapi import utils as _fm_utils
 
-    def resolve_with_depth_limit(schema_part, reference_schema, _depth=0):
+    def resolve_references(
+        schema_part: dict[str, Any],
+        reference_schema: dict[str, Any],
+        _refs: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
         schema_part = schema_part.copy()
-        if "$ref" in schema_part and _depth < max_depth:
-            ref_path = schema_part["$ref"]
-            # 标准 OpenAPI 引用格式："#/components/schemas/ModelName"
-            if ref_path.startswith("#/components/schemas/"):
-                model_name = ref_path.split("/")[-1]
-                components = reference_schema.get("components") or {}
-                schemas = components.get("schemas") or {}
-                if model_name in schemas:
-                    ref_schema = schemas[model_name].copy()
-                    schema_part.pop("$ref")
-                    schema_part.update(ref_schema)
+        ref = schema_part.get("$ref", "")
+        if ref.startswith("#/components/schemas/") and ref not in _refs:
+            model_name = ref.split("/")[-1]
+            schema_part = {
+                **reference_schema["components"]["schemas"][model_name],
+                **schema_part,
+            }
+            schema_part.pop("$ref")
+            _refs = _refs | {ref}
         for key, value in schema_part.items():
             if isinstance(value, dict):
-                schema_part[key] = resolve_with_depth_limit(
-                    value, reference_schema, _depth + 1
+                schema_part[key] = resolve_references(
+                    schema_part=value, reference_schema=reference_schema, _refs=_refs
                 )
             elif isinstance(value, list):
                 schema_part[key] = [
-                    resolve_with_depth_limit(item, reference_schema, _depth + 1)
+                    resolve_references(
+                        schema_part=item, reference_schema=reference_schema, _refs=_refs
+                    )
                     if isinstance(item, dict)
                     else item
                     for item in value
                 ]
         return schema_part
 
-    _fm_utils.resolve_schema_references = resolve_with_depth_limit
-    _fm_convert.resolve_schema_references = resolve_with_depth_limit
+    _fm_utils.resolve_schema_references = resolve_references
+    _fm_convert.resolve_schema_references = resolve_references
+
+
+def _localize_tool_schema(
+    schema: dict[str, Any], components: dict[str, Any]
+) -> dict[str, Any]:
+    """把剩余引用及其传递依赖迁入工具内，避免依赖原 OpenAPI 文档。"""
+    definitions: dict[str, Any] = {}
+
+    def rewrite(value: Any) -> Any:
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {key: rewrite(item) for key, item in value.items()}
+        ref = result.get("$ref", "")
+        if ref.startswith("#/components/schemas/"):
+            model_name = ref.split("/")[-1]
+            result["$ref"] = f"#/$defs/{model_name}"
+            if model_name not in definitions:
+                # 先登记，互相引用的模型也只复制一次。
+                definitions[model_name] = {}
+                definitions[model_name] = rewrite(components[model_name])
+        return result
+
+    result = rewrite(schema)
+    if definitions:
+        result["$defs"] = definitions
+    return result
 
 
 def _build_mcp(
@@ -217,10 +228,11 @@ def _build_mcp(
         http_client=client,
         # 仅暴露通用配置与试运行能力；新增 HTTP 接口不会自动成为工具。
         # fastapi-mcp 的操作与标签过滤取并集，白名单不能再搭配标签过滤。
-        include_operations=list(MCP_INCLUDED_OPERATIONS),
+        include_operations=list(included_operations(schema_app)),
     )
     # fastapi-mcp 0.4.0 给联合类型补入单一 type，使可空字段拒绝 null。
     # 仅移除转换器新增的约束，保留 OpenAPI 自己声明的 type。
+    components = schema_app.openapi().get("components", {}).get("schemas", {})
     body_routes = set()
     for tool in mcp.tools:
         operation = mcp.operation_map[tool.name]
@@ -241,6 +253,7 @@ def _build_mcp(
                 key in schema for key in ("anyOf", "oneOf", "allOf", "$ref")
             ):
                 properties[name].pop("type", None)
+        tool.inputSchema = _localize_tool_schema(tool.inputSchema, components)
         if request_body.get("required") and body_schema.get("type") == "object":
             body_routes.add((operation["method"], operation["path"]))
 
@@ -264,15 +277,18 @@ def _build_mcp(
     return mcp
 
 
-def _validate_mcp(mcp: FastApiMCP) -> None:
+def _validate_mcp(
+    mcp: FastApiMCP, operations: tuple[str, ...] = MCP_INCLUDED_OPERATIONS
+) -> None:
     # 0.4.0 在工具清单为空时不会清空调用映射，仍需按实际清单收敛。
     tool_names = {tool.name for tool in mcp.tools}
-    missing_operations = set(MCP_INCLUDED_OPERATIONS) - tool_names
+    allowed = set(operations)
+    missing_operations = allowed - tool_names
     if missing_operations:
         raise RuntimeError(
             f"MCP 白名单包含不存在的 operation: {sorted(missing_operations)}"
         )
-    if tool_names - set(MCP_INCLUDED_OPERATIONS):
+    if tool_names - allowed:
         raise RuntimeError("MCP 工具包含未授权的 operation")
     mcp.operation_map = {
         name: operation
@@ -280,23 +296,15 @@ def _validate_mcp(mcp: FastApiMCP) -> None:
         if name in tool_names
     }
     for tool in mcp.tools:
-        if tool.name == "get_maaend_options_api_scripts_maaend_options_post":
-            tool.description += (
-                "\n\n先创建 MaaEnd 托管并设置 Info.Path 为已安装的 MaaEnd 目录，"
-                "再用该托管的 scriptId 查询动态选项。"
-                "根据 controllerTypes 判断控制器协议：Adb 需配置模拟器与实例，"
-                "Win32 需配置游戏路径。控制器、基质与采集选项使用返回的真实值；"
-                "检查返回的 code，查询失败时先处理错误，不要猜测选项。"
-            )
-        elif tool.name == "get_task_status_api_dispatch_task__task_id__get":
-            tool.description += (
+        if tool.name == "get_task_status_api_dispatch_task__task_id__get":
+            tool.description = (tool.description or "") + (
                 "\n\n按 taskId 单点查询一个任务：运行中返回 running，已结束返回"
                 "success/error/cancelled 及结果文本与错误信息，不返回日志。"
                 "code=404 表示该 id 既不在运行中，也不在最近完成的记录里，"
                 "结果未知，不要判成功。"
             )
         elif tool.name == "search_history_api_history_search_post":
-            tool.description += (
+            tool.description = (tool.description or "") + (
                 "\n\n用于查询已结束运行的结果，建议按运行日期使用 DAILY 模式。"
                 "按账号、托管名称、记录编号及带偏移的时间核对 index 中的 status 与 message。"
                 "success 表示成功，error 表示执行失败，skipped/cancelled 分别表示跳过/取消；存储错误不改变执行结论。可用 recordId 获取详情；该接口不按 taskId 精确检索，按 taskId 取终态请用任务状态查询；"
@@ -312,6 +320,7 @@ class McpService:
         enabled = os.getenv("AUTO_MAS_ENABLE_MCP", "1") == "1"
         self._status = McpStatusData(
             enabled=enabled,
+            environmentEnabled=enabled,
             state="pending" if enabled else "skipped",
             instanceId=uuid4().hex,
             runId=uuid4().hex,
@@ -333,6 +342,14 @@ class McpService:
         self._instance: FastApiMCP | None = None
         self._client: httpx.AsyncClient | None = None
         self._routes: list[Any] = []
+        self._plugin_tool_routes: tuple[APIRoute, ...] = ()
+        self._tool_refresh_lock = asyncio.Lock()
+
+    def configure(self, *, enabled: bool) -> None:
+        """必要配置就绪后固定本次启动策略，不触发加载。"""
+        self._status.enabled = enabled and self._status.environmentEnabled
+        self._status.state = "pending" if self._status.enabled else "skipped"
+        self._status.revision += 1
 
     def status(self) -> McpStatusData:
         snapshot = self._status.model_copy()
@@ -439,37 +456,30 @@ class McpService:
             # 唯一加载流程串行导入，禁用时不会到达这里。
             package = await self._in_thread(importlib.import_module, "fastapi_mcp")
             self._check_open()
+            from app.services.common import telemetry
+
+            telemetry.enable_mcp_integration()
             await self._stage("building")
             import httpx
 
             app = self._app
             assert app is not None
-            schema_app = FastAPI(
-                title=app.title,
-                version=app.version,
-                description=app.description,
-                openapi_url=None,
-                routes=[
-                    route
-                    for route in app.routes
-                    if isinstance(route, APIRoute)
-                    and (route.operation_id or route.unique_id)
-                    in MCP_INCLUDED_OPERATIONS
-                ],
-            )
-            schema_app.openapi_version = app.openapi_version
+            plugin_tool_routes = _declared_tool_routes(app)
+            schema_app = _tool_schema_app(app)
             self._client = httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                 base_url="http://apiserver",
                 timeout=10.0,
             )
-            _patch_fastapi_mcp_ref_recursion()
+            _patch_fastapi_mcp_schema_references()
             self._instance = await self._in_thread(
                 _build_mcp, package.FastApiMCP, schema_app, self._client
             )
             self._check_open()
             await self._stage("validating")
-            await self._in_thread(_validate_mcp, self._instance)
+            await self._in_thread(
+                _validate_mcp, self._instance, included_operations(schema_app)
+            )
             self._check_open()
             await self._stage("mounting")
             # mount_http 是同步操作；记录本次新增路由，即使部分挂载失败也能精确撤回。
@@ -488,6 +498,8 @@ class McpService:
                 original = route.app
 
                 async def available(scope, receive, send, endpoint=original):
+                    if not self._closing and scope["method"] == "POST":
+                        await self._refresh_plugin_tools(app)
                     if self._closing:
                         await JSONResponse(
                             {"detail": "MCP service is closing"}, status_code=503
@@ -496,6 +508,7 @@ class McpService:
                         await endpoint(scope, receive, send)
 
                 route.app = available
+            self._plugin_tool_routes = plugin_tool_routes
             self._status.toolCount = len(self._instance.tools)
             self._finish("ready")
             logger.info(
@@ -505,12 +518,15 @@ class McpService:
             self._finish("cancelled")
         except Exception:
             logger.exception(f"MCP 加载失败: {self._status.stage}")
-            self._status.error = {
-                "importing": "import_failed",
-                "building": "build_failed",
-                "validating": "validation_failed",
-                "mounting": "mount_failed",
-            }[self._status.stage]
+            match self._status.stage:
+                case "importing":
+                    self._status.error = "import_failed"
+                case "building":
+                    self._status.error = "build_failed"
+                case "validating":
+                    self._status.error = "validation_failed"
+                case "mounting":
+                    self._status.error = "mount_failed"
             self._finish("cancelled" if self._closing else "failed")
         finally:
             if self._status.state != "ready":
@@ -524,7 +540,41 @@ class McpService:
                     logger.exception("MCP 资源清理失败，已禁止再次加载")
             await self._publish()
 
+    async def _refresh_plugin_tools(self, app: FastAPI) -> None:
+        """插件启停后刷新工具定义，沿用当前连接和请求转发客户端。"""
+        if _declared_tool_routes(app) == self._plugin_tool_routes:
+            return
+        async with self._tool_refresh_lock:
+            routes = _declared_tool_routes(app)
+            instance, client = self._instance, self._client
+            if self._closing or routes == self._plugin_tool_routes:
+                return
+            if instance is None or client is None:
+                return
+            schema_app = _tool_schema_app(app)
+
+            def build() -> FastApiMCP:
+                updated = _build_mcp(type(instance), schema_app, client)
+                _validate_mcp(updated, included_operations(schema_app))
+                return updated
+
+            try:
+                updated = await asyncio.to_thread(build)
+            except Exception:
+                logger.opt(exception=True).warning("刷新插件 MCP 工具失败")
+                return
+            if self._closing or _declared_tool_routes(app) != routes:
+                return
+            # 现有会话每次从实例读取工具和操作表，替换定义时无需重新挂载服务。
+            instance.tools = updated.tools
+            instance.operation_map = updated.operation_map
+            instance._request = updated._request
+            self._plugin_tool_routes = routes
+            self._status.toolCount = len(updated.tools)
+            self._status.revision += 1
+
     async def _release(self) -> None:
+        self._plugin_tool_routes = ()
         if self._app is not None and self._routes:
             owned = {id(route) for route in self._routes}
             self._app.router.routes[:] = [

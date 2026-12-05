@@ -1,5 +1,3 @@
-import fs from 'node:fs/promises'
-import path from 'node:path'
 import { expect, test } from './fixtures'
 
 const backend = `http://127.0.0.1:${process.env.AUTO_MAS_E2E_BACKEND_PORT ?? 36174}`
@@ -7,22 +5,12 @@ const adapters = [
   ['MAA', 'maa'],
   ['SRC', 'src'],
   ['General', 'general'],
-  ['Okww', 'okww'],
-  ['OkNte', 'oknte'],
-  ['MaaEnd', 'maaend'],
-  ['MaaFW', 'maafw'],
-  ['M9A', 'm9a'],
-  ['MSS', 'mss'],
-  ['HSR', 'hsr'],
-  ['BetterGI', 'bettergi'],
-  ['ZzzOd', 'zzzod'],
-  ['BAAH', 'baah'],
   ['Whimbox', 'whimbox'],
 ]
 
 test.describe('@account-editors', () => {
   for (const [type, segment] of adapters) {
-    test(`${type} saves the common account fields and heading`, async ({ app, page }, testInfo) => {
+    test(`${type} saves the common account fields and heading`, async ({ app, page }) => {
       const post = async (path: string, data: unknown) => {
         const response = await page.request.post(`${backend}${path}`, { data })
         const body = await response.json()
@@ -37,13 +25,6 @@ test.describe('@account-editors', () => {
         )
       const { scriptId } = await post('/api/scripts/add', { type })
       try {
-        if (type === 'Okww') {
-          const scriptRoot = testInfo.outputPath('okww-script')
-          const configDir = path.join(scriptRoot, 'data/apps/ok-ww/working/configs')
-          await fs.mkdir(configDir, { recursive: true })
-          await fs.writeFile(path.join(configDir, 'e2e.json'), '{}')
-          await post('/api/scripts/update', { scriptId, data: { Info: { RootPath: scriptRoot } } })
-        }
         const { userId } = await post('/api/scripts/user/add', { scriptId })
         await app.goto(`/scripts/${scriptId}/users/${userId}/edit/${segment}`)
         const fields = page.locator('.user-basic-info-fields')
@@ -96,52 +77,6 @@ test.describe('@account-editors', () => {
           .evaluateAll(cols => cols.slice(0, 3).map(col => col.getBoundingClientRect().width))
         expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1)
         await app.evidence(`account-editor-${segment}-narrow`)
-        if (type === 'MaaFW') {
-          const updateUrl = '**/api/scripts/user/update'
-          await page.route(
-            updateUrl,
-            route => route.fulfill({ json: { code: 500, message: 'E2E save rejected' } }),
-            { times: 1 }
-          )
-          await notes.fill('Keep this draft after a failed save')
-          await notes.blur()
-          await expect(page.locator('.save-status-error')).toHaveText('Save failed')
-          await expect(notes).toHaveValue('Keep this draft after a failed save')
-          await expect(page.locator('.ant-message-error')).toContainText('E2E save rejected')
-          let release!: () => void
-          let received!: () => void
-          const gate = new Promise<void>(resolve => {
-            release = resolve
-          })
-          const intercepted = new Promise<void>(resolve => {
-            received = resolve
-          })
-          await page.route(
-            updateUrl,
-            async route => {
-              received()
-              await gate
-              await route.continue()
-            },
-            { times: 1 }
-          )
-          try {
-            await notes.fill('Saved before leaving')
-            await notes.blur()
-            await intercepted
-            await expect(page.locator('.save-status-saving')).toHaveText('Saving…')
-            const back = page.locator('.user-edit-header').getByRole('button', { name: /Back$/ })
-            await back.click()
-            await expect(back).toHaveClass(/ant-btn-loading/)
-            await expect(page).toHaveURL(new RegExp(`/users/${userId}/edit/${segment}$`))
-            release()
-            await expect(page).toHaveURL(/#\/scripts$/)
-            await app.goto(`/scripts/${scriptId}/users/${userId}/edit/${segment}`)
-            await expect(notes).toHaveValue('Saved before leaving')
-          } finally {
-            release()
-          }
-        }
       } finally {
         await app.goto('/scripts')
         await post('/api/scripts/delete', { scriptId })

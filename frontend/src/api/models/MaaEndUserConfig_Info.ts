@@ -4,53 +4,13 @@
 /* eslint-disable */
 export type MaaEndUserConfig_Info = {
     /**
-     * base 来源（shared=共享/independent=独立/native=原生）
-     */
-    Base?: ('shared' | 'independent' | 'native' | null);
-    /**
-     * 账号ID
-     */
-    Id?: (string | null);
-    /**
-     * 是否启用覆写常规配置
-     */
-    IfQuickConfig?: (boolean | null);
-    /**
-     * 任务后执行脚本
+     * 是否在任务后执行脚本
      */
     IfScriptAfterTask?: (boolean | null);
     /**
-     * 任务前执行脚本
+     * 是否在任务前执行脚本
      */
     IfScriptBeforeTask?: (boolean | null);
-    /**
-     * 账号名称
-     */
-    Name?: (string | null);
-    /**
-     * 备注
-     */
-    Notes?: (string | null);
-    /**
-     * 密码
-     */
-    Password?: (string | null);
-    /**
-     * 剩余天数
-     */
-    RemainedDay?: (number | null);
-    /**
-     * MaaEnd 启动服务器选项原值，官服为旧配置兼容值
-     */
-    Resource?: (string | null);
-    /**
-     * 理智任务策略：指定任务、原生策略或库存目标
-     */
-    SanityStrategy?: ('MAS' | 'Native' | 'Inventory' | null);
-    /**
-     * 理智任务配置模式
-     */
-    SanityMode?: (string | null);
     /**
      * 任务后脚本路径
      */
@@ -60,6 +20,26 @@ export type MaaEndUserConfig_Info = {
      */
     ScriptBeforeTask?: (string | null);
     /**
+     * 账号ID
+     */
+    Id?: (string | null);
+    /**
+     * 密码
+     */
+    Password?: (string | null);
+    /**
+     * 账号名称
+     */
+    Name?: (string | null);
+    /**
+     * 备注
+     */
+    Notes?: (string | null);
+    /**
+     * 剩余天数
+     */
+    RemainedDay?: (number | null);
+    /**
      * 是否启用
      */
     Status?: (boolean | null);
@@ -67,5 +47,29 @@ export type MaaEndUserConfig_Info = {
      * 账号标签信息
      */
     readonly Tag?: (string | null);
+    /**
+     * base 来源（shared=共享/independent=独立/native=原生）
+     */
+    Base?: ('shared' | 'independent' | 'native' | null);
+    /**
+     * 是否启用覆写常规配置
+     */
+    IfQuickConfig?: (boolean | null);
+    /**
+     * MaaEnd 启动服务器选项原值，官服为旧配置兼容值
+     */
+    Resource?: (string | null);
+    /**
+     * 协议空间策略：库存保持、指定任务或原生配置
+     */
+    SanityStrategy?: ('MAS' | 'Native' | 'Inventory' | null);
+    /**
+     * 理智任务配置模式
+     */
+    SanityMode?: (string | null);
+    /**
+     * 基质刷取配置模式
+     */
+    AutoEssenceMode?: (string | null);
 };
 

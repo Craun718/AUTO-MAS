@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
-import { reactive } from 'vue'
+import { createApp, effectScope, reactive } from 'vue'
+import { VueQueryPlugin } from '@tanstack/vue-query'
 import { message } from 'ant-design-vue'
 import {
   CancelablePromise,
@@ -9,6 +10,7 @@ import {
   type OutBase,
   type SettingGetOut,
 } from '@/api'
+import { queryClient } from '@/services/queryClient'
 
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@/i18n', () => ({ translate: (key: string) => key }))
@@ -31,7 +33,14 @@ function pending<T>() {
 }
 
 let useSettingPersistence: (typeof import('./useSettingPersistence'))['useSettingPersistence']
+let scope: ReturnType<typeof effectScope>
 const syncBackendConfig = vi.fn()
+
+function createPersistence(settings: GlobalConfig) {
+  const app = createApp({})
+  app.use(VueQueryPlugin, { queryClient })
+  return scope.run(() => app.runWithContext(() => useSettingPersistence(settings, vi.fn())))!
+}
 
 beforeEach(async () => {
   vi.clearAllMocks()
@@ -43,9 +52,12 @@ beforeEach(async () => {
     },
   })
   ;({ useSettingPersistence } = await import('./useSettingPersistence'))
+  scope = effectScope()
 })
 
 afterEach(() => {
+  scope.stop()
+  queryClient.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
@@ -54,7 +66,7 @@ describe('settings persistence contract', () => {
   it('applies only the confirmed field and sends cloneable desktop configuration', async () => {
     const settings = reactive<GlobalConfig>({
       Function: { IfSilence: false, IfAllowSleep: true },
-      Notify: { IfSendStatistic: false },
+      Notify: { IfSendStatistic: false, KoishiServerAddress: '' },
     })
     const request = pending<OutBase>()
     const write = vi
@@ -68,7 +80,7 @@ describe('settings persistence contract', () => {
     syncBackendConfig.mockImplementation(async data => {
       desktopConfigurations.push(structuredClone(data))
     })
-    const persistence = useSettingPersistence(settings, vi.fn())
+    const persistence = createPersistence(settings)
 
     const saved = persistence.handleSettingChange('Function', 'IfSilence', true)
     expect(persistence.loading.value).toBe(true)
@@ -89,39 +101,40 @@ describe('settings persistence contract', () => {
     ).resolves.toBe(true)
     expect(settings.Notify?.IfSendStatistic).toBe(true)
     expect(read).not.toHaveBeenCalled()
-  })
 
-  it('waits for normalized values from the backend before confirming the save', async () => {
-    const settings = reactive<GlobalConfig>({ Notify: { KoishiServerAddress: '' } })
-    vi.spyOn(UpdateService, 'updateScriptApiSettingUpdatePost').mockImplementation(() =>
-      reply(success)
-    )
-    const response = pending<SettingGetOut>()
-    const read = vi
-      .spyOn(GetService, 'getScriptsApiSettingGetPost')
-      .mockReturnValue(response.promise)
-    const persistence = useSettingPersistence(settings, vi.fn())
-    const saved = persistence.handleSettingChange(
+    const normalized = pending<SettingGetOut>()
+    read.mockReturnValueOnce(normalized.promise)
+    const normalizedSave = persistence.handleDynamicSettingChange(
       'Notify',
       'KoishiServerAddress',
       'http://127.0.0.1:5140/'
     )
-    let settled = false
-    void saved.then(() => {
-      settled = true
+    let confirmed = false
+    void normalizedSave.then(() => {
+      confirmed = true
     })
-
     await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
-    expect(settled).toBe(false)
+    expect(confirmed).toBe(false)
+    expect(persistence.loading.value).toBe(true)
     expect(settings.Notify?.KoishiServerAddress).toBe('')
-    response.resolve({
-      code: 200,
-      data: { Notify: { KoishiServerAddress: 'http://127.0.0.1:5140' } },
+    expect(write).toHaveBeenLastCalledWith({
+      data: { Notify: { KoishiServerAddress: 'http://127.0.0.1:5140/' } },
     })
-
-    await expect(saved).resolves.toBe(true)
-    expect(settings.Notify?.KoishiServerAddress).toBe('http://127.0.0.1:5140')
-    expect(syncBackendConfig).toHaveBeenCalledOnce()
+    normalized.resolve({
+      code: 200,
+      data: {
+        Function: { IfSilence: true, IfAllowSleep: true },
+        Notify: { IfSendStatistic: true, KoishiServerAddress: 'http://127.0.0.1:5140' },
+      },
+    })
+    await expect(normalizedSave).resolves.toBe(true)
+    expect(settings.Notify).toEqual({
+      IfSendStatistic: true,
+      KoishiServerAddress: 'http://127.0.0.1:5140',
+    })
+    expect(settings.Function).toEqual({ IfSilence: true, IfAllowSleep: true })
+    expect(desktopConfigurations.at(-1)).toMatchObject({ Function: settings.Function })
+    expect(persistence.loading.value).toBe(false)
   })
 
   it('preserves saved values on failure, allows retry and keeps replay rejection semantics', async () => {
@@ -138,7 +151,7 @@ describe('settings persistence contract', () => {
     const read = vi
       .spyOn(GetService, 'getScriptsApiSettingGetPost')
       .mockImplementation(() => reply<SettingGetOut>({ code: 200, data: settings }))
-    const persistence = useSettingPersistence(settings, vi.fn())
+    const persistence = createPersistence(settings)
 
     await expect(persistence.handleSettingChange('Function', 'IfSilence', true)).resolves.toBe(
       false
@@ -154,8 +167,62 @@ describe('settings persistence contract', () => {
     )
     expect(settings.Replay?.Port).toBe(4455)
     expect(write).toHaveBeenCalledTimes(3)
+    expect(write.mock.calls.map(([request]) => request.data)).toEqual([
+      { Function: { IfSilence: true } },
+      { Function: { IfSilence: true } },
+      { Replay: { Port: 4456 } },
+    ])
     expect(read).not.toHaveBeenCalled()
     expect(message.error).toHaveBeenCalledTimes(2)
+    expect(persistence.loading.value).toBe(false)
+  })
+
+  it('saves several fields of one group in a single request and applies none of them on failure', async () => {
+    const settings = reactive<GlobalConfig>({
+      DesktopSession: { Targets: [], StartOnOpen: ['a'] },
+    })
+    const rejected: OutBase = { code: 500, status: 'error', message: 'setting rejected' }
+    const write = vi
+      .spyOn(UpdateService, 'updateScriptApiSettingUpdatePost')
+      .mockImplementationOnce(() => reply(rejected))
+      .mockImplementationOnce(() => reply(success))
+    const persistence = createPersistence(settings)
+    const swap = { Targets: ['a'], StartOnOpen: [] }
+
+    await expect(persistence.handleSettingGroupChange('DesktopSession', swap)).resolves.toBe(false)
+    expect(settings.DesktopSession).toEqual({ Targets: [], StartOnOpen: ['a'] })
+
+    await expect(persistence.handleSettingGroupChange('DesktopSession', swap)).resolves.toBe(true)
+    expect(settings.DesktopSession).toEqual(swap)
+    expect(write.mock.calls.map(([request]) => request.data)).toEqual([
+      { DesktopSession: swap },
+      { DesktopSession: swap },
+    ])
+  })
+
+  it('serializes rapid setting updates and coalesces pending writes for the same field', async () => {
+    const settings = reactive<GlobalConfig>({
+      Function: { IfSilence: false, IfAllowSleep: false },
+    })
+    const firstGate = pending<OutBase>()
+    const write = vi
+      .spyOn(UpdateService, 'updateScriptApiSettingUpdatePost')
+      .mockReturnValueOnce(firstGate.promise)
+      .mockImplementation(() => reply(success))
+    const persistence = createPersistence(settings)
+
+    const p1 = persistence.handleSettingChange('Function', 'IfSilence', true)
+    const p2 = persistence.handleSettingChange('Function', 'IfAllowSleep', true)
+    const p3 = persistence.handleSettingChange('Function', 'IfAllowSleep', false)
+
+    expect(write).toHaveBeenCalledTimes(1)
+    firstGate.resolve(success)
+    await expect(Promise.all([p1, p2, p3])).resolves.toEqual([true, true, true])
+    expect(write.mock.calls.map(([request]) => request.data)).toEqual([
+      { Function: { IfSilence: true } },
+      { Function: { IfAllowSleep: false } },
+    ])
+    expect(settings.Function).toEqual({ IfSilence: true, IfAllowSleep: false })
     expect(persistence.loading.value).toBe(false)
   })
 })

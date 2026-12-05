@@ -2,18 +2,4 @@
 /* istanbul ignore file */
 /* tslint:disable */
 /* eslint-disable */
-export type GlobalConfig_StartInput = {
-    /**
-     * 是否在定时队列前五分钟唤醒电脑
-     */
-    IfScheduledWakeUp?: (boolean | null);
-    /**
-     * 是否启动时直接最小化
-     */
-    IfMinimizeDirectly?: (boolean | null);
-    /**
-     * 是否自动启动
-     */
-    IfSelfStart?: (boolean | null);
-};
-
+export type { GlobalConfig_Start as GlobalConfig_StartInput } from './GlobalConfig_Start';

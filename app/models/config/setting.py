@@ -24,7 +24,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 from app.config import (
     ConfigCollection,
@@ -42,6 +48,7 @@ from app.config.types import (
     JsonDictString,
     UrlString,
 )
+from app.config.wire import reject_bool_as_int
 
 from .base import DomainEntry
 from .queue import Webhook
@@ -59,6 +66,17 @@ QQGroupCommandWhitelist = Annotated[
     Field(max_length=100),
 ]
 
+DESKTOP_SESSION_TARGET_LIMIT = 100
+
+DesktopSessionTargetId = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        to_lower=True,
+        pattern=r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
+    ),
+]
+
 
 class FluxdownRecord(BaseModel):
     """FluxDown 下载历史中的一条记录。"""
@@ -70,6 +88,9 @@ class FluxdownRecord(BaseModel):
     segments: int | None = Field(default=None, description="分段数")
     proxy: str | None = Field(default=None, description="使用的代理")
     checksum: str | None = Field(default=None, description="校验信息")
+    diagnostic: dict[str, object] | None = Field(
+        default=None, description="统一下载诊断摘要（不包含凭据和原始压缩包）"
+    )
     status: str | None = Field(
         default=None,
         description="状态：success、failed、checksum_fail、fluxdown_fallback",
@@ -80,6 +101,33 @@ class FluxdownRecord(BaseModel):
 
 class GlobalConfig(DomainEntry):
     "全局配置"
+
+    class PluginHostFields(ConfigGroup):
+        max_operations: int = Field(default=32, ge=1, description="插件命令并发上限")
+
+    class DownloadFields(ConfigGroup):
+        max_running: int = Field(default=4, ge=1, description="统一下载并发上限")
+        cache_mb: int = Field(
+            default=1024,
+            ge=256,
+            le=9999,
+            description="下载缓存容量上限（MB），超限时仅回收零引用文件",
+        )
+        attempts: int = Field(default=3, ge=1, description="网络失败最大尝试次数")
+        retry_delay: float = Field(default=1, ge=0, description="下载重试退避初始秒数")
+
+    class UvFields(ConfigGroup):
+        preferred_mirror: Annotated[str, ui(visibility=UiVisibility.HIDE)] = Field(
+            default="", description="插件安装最近成功的 PyPI 镜像"
+        )
+
+    plugin: PluginHostFields = Field(
+        default_factory=PluginHostFields, description="插件宿主"
+    )
+    download: DownloadFields = Field(
+        default_factory=DownloadFields, description="下载管理"
+    )
+    uv: UvFields = Field(default_factory=UvFields, description="插件安装环境")
 
     class DataFields(ConfigGroup):
         IfShowNotice: bool = Field(
@@ -101,15 +149,6 @@ class GlobalConfig(DomainEntry):
                     "2000-01-01 00:00:00"
                 ).replace(tzinfo=local_timezone()),
                 description="上次公告更新时间",
-            )
-        )
-
-        LastStageUpdated: Annotated[datetime, tz(local_timezone), ui(format="hms")] = (
-            Field(
-                default_factory=lambda: datetime.fromisoformat(
-                    "2000-01-01 00:00:00"
-                ).replace(tzinfo=local_timezone()),
-                description="上次关卡更新时间",
             )
         )
 
@@ -142,14 +181,6 @@ class GlobalConfig(DomainEntry):
             description="分享站外观上传记录：{用户名: {外观 ID: {fileId, fileKey, displayName, updatedAt}}}",
         )
 
-        StageData: Annotated[JsonDictString, legacy(group="Data", name="Stage")] = (
-            Field(default_factory=lambda: "{ }", description="关卡信息数据")
-        )
-
-        StageETag: str = Field(
-            default_factory=lambda: "", description="关卡数据的版本标识符"
-        )
-
     Data: Annotated[DataFields, ui(visibility=UiVisibility.HIDE)] = Field(
         default_factory=DataFields
     )
@@ -167,9 +198,39 @@ class GlobalConfig(DomainEntry):
 
     Display: DisplayFields = Field(default_factory=DisplayFields)
 
+    class DesktopSessionFields(ConfigGroup):
+        Targets: list[DesktopSessionTargetId] = Field(
+            default_factory=list,
+            max_length=DESKTOP_SESSION_TARGET_LIMIT,
+            description="单独启动时在桌面分身运行的托管",
+        )
+        StartOnOpen: list[DesktopSessionTargetId] = Field(
+            default_factory=list,
+            max_length=DESKTOP_SESSION_TARGET_LIMIT,
+            description="打开桌面分身并启动任务时一并派发的队列和托管，按派发顺序排列",
+        )
+        LegacyMigrated: Annotated[bool, ui(visibility=UiVisibility.HIDE)] = Field(
+            default=False,
+            description="是否已把托管旧的执行会话设置并入单独启动清单",
+        )
+
+        @field_validator("Targets", "StartOnOpen")
+        @classmethod
+        def _dedupe_targets(cls, value: list[str]) -> list[str]:
+            return list(dict.fromkeys(value))
+
+    DesktopSession: DesktopSessionFields = Field(
+        default_factory=DesktopSessionFields, description="桌面分身"
+    )
+
     class FunctionFields(ConfigGroup):
-        HistoryRetentionTime: Literal[7, 15, 30, 60, 90, 180, 365, 0] = Field(
-            default_factory=lambda: 0, description="历史记录保留时间（天）"
+        HistoryRetentionTime: Annotated[
+            Literal[7, 15, 30, 60, 90, 180, 365, 0], BeforeValidator(reject_bool_as_int)
+        ] = Field(default_factory=lambda: 0, description="历史记录保留时间（天）")
+
+        HistoryOrder: Literal["desc", "asc"] = Field(
+            default_factory=lambda: "desc",
+            description="历史记录页同一天内记录条目的顺序：desc 最新在前，asc 最早在前",
         )
 
         IfAgreeBilibili: bool = Field(
@@ -182,6 +243,11 @@ class GlobalConfig(DomainEntry):
 
         IfBlockAd: bool = Field(
             default_factory=lambda: False, description="是否屏蔽模拟器广告"
+        )
+
+        IfEnableMCP: bool = Field(
+            default_factory=lambda: True,
+            description="启动时是否启用 MCP 服务，重启后生效",
         )
 
         IfEnableTelemetry: bool = Field(
@@ -338,8 +404,10 @@ class GlobalConfig(DomainEntry):
             default_factory=lambda: False, description="是否在定时队列前五分钟唤醒电脑"
         )
 
+        # 沿用旧字段名，保留已保存的自启后台运行偏好。
         IfMinimizeDirectly: bool = Field(
-            default_factory=lambda: False, description="是否启动时直接最小化"
+            default_factory=lambda: False,
+            description="是否在开机自启或定时唤醒启动时静默进入托盘",
         )
 
         IfSelfStart: bool = Field(

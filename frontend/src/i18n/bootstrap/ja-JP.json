@@ -38,6 +38,7 @@
     "couldNotOpenLink": "リンクを開けませんでした。アドレスを手動でコピーしてください",
     "maximizeWindow": "最大化",
     "minimize": "最小化",
+    "minimizeFailed": "ウィンドウを最小化できません",
     "minimizeMasToTray": "MAS をトレイに最小化",
     "minimizeToTrayFailed": "トレイに最小化できませんでした。トレイの設定を確認してください。",
     "pleaseWaitAppClosing": "終了処理中です。しばらくお待ちください",
@@ -92,7 +93,9 @@
       "updateRuntime": "Runtime を更新"
     },
     "msg": {
+      "backingUpUpgrade": "更新前のデータをバックアップしています…",
       "execFailed": "実行に失敗しました",
+      "autoRetry": "起動を再試行しています",
       "initDone": "初期設定が完了しました",
       "initFailed": "初期設定に失敗しました",
       "skippedStep": "{step} をスキップしました"
@@ -218,6 +221,7 @@
     "recover": "初期化に戻る"
   },
   "apiErrors": {
-    "settingsLoadFailed": "設定の取得に失敗しました"
+    "settingsLoadFailed": "設定の取得に失敗しました",
+    "pluginPanelFallback": "プラグインのパネルを開けないため、標準エディターを表示しています。"
   }
 }

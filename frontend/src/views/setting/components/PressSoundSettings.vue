@@ -259,10 +259,7 @@ const handlePressSoundPreview = (phase?: PressSoundPhase) => {
       </div>
     </SettingRow>
 
-    <SettingRow
-      :label="t('core.setting.basic.pressSoundVolume')"
-      :hint="t('core.setting.basic.pressSoundVolumeTip')"
-    >
+    <SettingRow :label="t('core.setting.basic.pressSoundVolume')">
       <div class="sound-volume-row">
         <a-slider
           class="sound-volume-slider"
@@ -329,6 +326,7 @@ const handlePressSoundPreview = (phase?: PressSoundPhase) => {
 
 .sound-volume-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
   width: 100%;
@@ -336,7 +334,7 @@ const handlePressSoundPreview = (phase?: PressSoundPhase) => {
 }
 
 .sound-volume-slider {
-  flex: 1;
+  flex: 1 1 80px;
   min-width: 64px;
   margin: 0;
 }

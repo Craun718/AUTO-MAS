@@ -1,6 +1,20 @@
 import type { FluxdownInstallOut, GlobalConfig_UI, GlobalConfig_Update } from '@/api'
 import type { AnalyticsContext, RendererAnalyticsEvent } from '@/types/analytics'
 import type { FrontendCloseRequest } from '@/types/appLifecycle'
+import type { UpgradeBackupDirectory, UpgradeBackupSelection } from '@/types/upgradeBackup'
+import type {
+  DesktopSessionPendingRequest,
+  DesktopSessionPrompt,
+  DesktopSessionPromptAction,
+  DesktopSessionRequest,
+  DesktopSessionStartRequest,
+  DesktopSessionConnectResult,
+  DesktopSessionFirstLogin,
+  DesktopSessionRepair,
+  DesktopSessionSnapshot,
+  DesktopSessionStartResult,
+  DesktopQueueResult,
+} from '../../electron/services/desktopSessionProtocol'
 import type { AppearanceCategory, MascotImportResult, MascotSummary } from '@/types/mascotPack'
 import type {
   DesktopMascotHostAPI,
@@ -16,23 +30,12 @@ import type {
   OnlineAppearanceDetailResult,
   OnlineAppearanceInstallResult,
   OnlineAppearanceListResult,
+  OnlineAppearancePrepareProgress,
   OnlineAppearancePrepareResult,
   OnlineAppearanceQuery,
 } from '@/types/appearance'
 
 // Electron API 类型定义
-export interface PathDiscoveryCandidate {
-  path: string
-  channel?: 'China' | 'Global'
-}
-
-export interface PathDiscoveryResult {
-  success: boolean
-  candidates?: PathDiscoveryCandidate[]
-  path?: string
-  channel?: 'China' | 'Global'
-  error?: string
-}
 
 export interface RelatedProcess {
   pid: number
@@ -52,6 +55,11 @@ export interface ElectronConfig {
     [key: string]: unknown
   }
   [key: string]: unknown
+}
+
+export interface MysteryAccessContext {
+  deviceHash: string
+  backendHash: string
 }
 
 export type ElectronApiEndpointKey = 'local' | 'websocket'
@@ -218,8 +226,29 @@ export interface VirtualDisplayPromptPayload {
 }
 
 export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHostAPI {
+  appUpdateCheck(
+    input: import('../../electron/services/appUpdateTypes').AppUpdateSettings
+  ): Promise<import('../../electron/services/appUpdateTypes').AppUpdateCheck>
+  appUpdateStatus(): Promise<import('../../electron/services/appUpdateTypes').AppUpdateSnapshot>
+  appUpdateStart(
+    version: string,
+    input: import('../../electron/services/appUpdateTypes').AppUpdateSettings,
+    downloader?: 'builtin' | 'fluxdown'
+  ): Promise<{ code: number; message?: string }>
+  appUpdateCancel(): Promise<{ code: number; message?: string }>
+  appUpdateSwitch(): Promise<{ code: number; message?: string }>
+  appUpdateInstall(): Promise<{ code: number; message?: string }>
+  onAppUpdate(
+    callback: (event: import('../../electron/services/appUpdateTypes').AppUpdateEvent) => void
+  ): () => void
   analytics?: {
     getContext: () => Promise<AnalyticsContext>
+    beginInitialization: () => Promise<{ generation: AnalyticsContext; attempt: number | null }>
+    finishInitialization: (
+      context: AnalyticsContext,
+      attempt: number | null,
+      event: RendererAnalyticsEvent
+    ) => void
     trackEvent: (context: number, event: RendererAnalyticsEvent) => void
   }
   isMacOS: boolean
@@ -230,8 +259,11 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
   /** 不带选择状态时表示资源列表变化。 */
   onMascotChanged?: (callback: (selection?: DesktopMascotSelection) => void) => () => void
   openDevTools: () => Promise<void>
-  selectFolder: () => Promise<string | null>
-  selectFile: (filters?: unknown[]) => Promise<string[]>
+  selectFolder: (options?: { title?: string; defaultPath?: string }) => Promise<string | null>
+  selectFile: (
+    filters?: unknown[],
+    options?: { title?: string; defaultPath?: string }
+  ) => Promise<string[]>
   saveTextFile: (
     defaultName: string,
     content: string,
@@ -239,8 +271,6 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
     dialogOptions?: { dialogTitle?: string; buttonLabel?: string }
   ) => Promise<{ success: boolean; filePath?: string; error?: string }>
   openUrl: (url: string) => Promise<{ success: boolean; error?: string }>
-  discoverOkwwPath: () => Promise<PathDiscoveryResult>
-  discoverWutheringWavesPath: () => Promise<PathDiscoveryResult>
 
   // 窗口控制
   windowMinimize: () => Promise<boolean>
@@ -298,7 +328,7 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
   // 配置文件操作
   // 仅覆盖 config 中的字段；defaults 只补齐文件中缺失的字段。
   saveConfig: (config: unknown, defaults?: unknown) => Promise<void>
-  loadConfig: () => Promise<ElectronConfig | null>
+  loadConfig: (strict?: boolean) => Promise<ElectronConfig | null>
   resetConfig: () => Promise<void>
 
   // 应用初始化版本（保存前端版本号用于比对）
@@ -326,78 +356,27 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
     errorCode?: 'window-unavailable' | 'directory-missing' | 'no-files'
     error?: string
   }>
-  exportMaaIssueReport: (dialogLabels?: { title: string; zipFilterName: string }) => Promise<{
+  specialtyIssueReportOptions: () => Promise<
+    Record<string, { displayName: string; scope: 'project' | 'specialty'; segmented: boolean }>
+  >
+  exportSpecialtyIssueReport: (
+    target: string | { configType: string },
+    dialogLabels?: { title: string; zipFilterName: string }
+  ) => Promise<{
     success: boolean
     message?: string
     zipPath?: string
+    directoryPaths?: string[]
     error?: string
-    errorCode?: 'no-installation' | 'no-files' | 'export-failed'
+    errorCode?:
+      | 'no-script'
+      | 'unsupported-specialty'
+      | 'segmented-rules-unavailable'
+      | 'no-installation'
+      | 'no-files'
+      | 'export-failed'
     collectedCount?: number
     incompleteCount?: number
-  }>
-  exportMaaEndIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    directoryPaths?: string[]
-    incompleteCount?: number
-    error?: string
-  }>
-  exportOkwwIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportOkNteIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportZzzOdIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportWhimboxIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportBetterGIIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  /** configTypes：要列出的脚本配置类名（MaaFW 特调注册表的 scriptConfigType） */
-  listMaaFWIssueReportScripts: (configTypes: string[]) => Promise<
-    Array<{
-      uid: string
-      type: string
-      name: string
-      projectLabel: string
-    }>
-  >
-  exportMaaFWIssueReport: (scriptId: string) => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportM9AIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
-  }>
-  exportMSSIssueReport: () => Promise<{
-    success: boolean
-    message?: string
-    zipPath?: string
-    error?: string
   }>
   exportDataBackup: () => Promise<{
     success: boolean
@@ -405,6 +384,10 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
     zipPath?: string
     error?: string
   }>
+  getUpgradeBackupDirectory: () => Promise<UpgradeBackupDirectory | null>
+  chooseUpgradeBackupDirectory: (reset: boolean) => Promise<UpgradeBackupSelection | null>
+  confirmUpgradeBackupDirectory: (id: string) => Promise<UpgradeBackupDirectory>
+  cancelUpgradeBackupDirectory: (id: string) => Promise<void>
   /** 不传 fromOffset 返回整份字符串；传了只返回该字节偏移之后的新增部分。 */
   getLogs: {
     (lines?: number, fileName?: string): Promise<string>
@@ -446,6 +429,7 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
   readFileBase64: (filePath: string, maxBytes?: number) => Promise<{ base64: string; size: number }>
 
   getAppPath: (name: string) => Promise<string>
+  verifyMysteryAccessCode: (accessCode: string, context: MysteryAccessContext) => Promise<boolean>
 
   // 自定义外观包
   listAppearances?: () => Promise<InstalledAppearance[]>
@@ -484,9 +468,16 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
     zipPath: string,
     category?: AppearanceCategory
   ) => Promise<LocalAppearanceInspectResult>
-  inspectAppearanceCover?: (
-    imagePath: string
-  ) => Promise<{ success: boolean; dataUrl?: string; error?: string }>
+  inspectAppearanceCover?: (imagePath: string) => Promise<{
+    success: boolean
+    dataUrl?: string
+    width?: number
+    height?: number
+    error?: string
+  }>
+  onOnlineAppearancePrepareProgress?: (
+    callback: (progress: OnlineAppearancePrepareProgress) => void
+  ) => () => void
   onAppearanceChanged?: (callback: () => void) => () => void
   onThemeConfigChanged?: (callback: (config: unknown) => void) => () => void
 
@@ -506,6 +497,34 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
 
   // API 端点获取
   getApiEndpoint: (key: ElectronApiEndpointKey) => Promise<string>
+  desktopSessionSupported?: () => Promise<boolean>
+  desktopSessionOpen?: (input: DesktopSessionRequest) => Promise<void | 'setup_required'>
+  desktopSessionConnectForTask?: (
+    login?: DesktopSessionFirstLogin
+  ) => Promise<DesktopSessionConnectResult>
+  desktopSessionCancelTaskConnect?: (id: number) => Promise<void>
+  desktopSessionCheck?: () => Promise<DesktopSessionSnapshot | null>
+  desktopSessionGetPrompt?: () => Promise<DesktopSessionPrompt | null>
+  desktopSessionRespondToPrompt?: (id: number, action: DesktopSessionPromptAction) => Promise<void>
+  onDesktopSessionPrompt?: (callback: () => void) => () => void
+  desktopSessionRepair?: (plan: DesktopSessionRepair[]) => Promise<string | undefined>
+  desktopSessionExportLogs?: () => Promise<boolean>
+  desktopSessionPending?: () => Promise<DesktopSessionPendingRequest | null>
+  desktopSessionStart?: (request: DesktopSessionStartRequest) => Promise<DesktopSessionStartResult>
+  desktopSessionBounds?: (bounds: { x: number; y: number; width: number; height: number }) => void
+  desktopSessionWindow?: (action: 'show' | 'hide') => void
+  authorizeLocalTool?: (
+    base: string,
+    plugin: string,
+    activation: string,
+    page: string
+  ) => Promise<string | null>
+  onDesktopSessionConnectionChanged?: (callback: (id: number | null) => void) => () => void
+  desktopSessionVolume?: (volume: number) => void
+  desktopSessionLogs?: () => Promise<string>
+  onDesktopSessionState?: (callback: (state: DesktopSessionSnapshot) => void) => () => void
+  onDesktopSessionPending?: (callback: () => void) => () => void
+  onDesktopSessionTasksStarted?: (callback: (tasks: DesktopQueueResult[]) => void) => () => void
 
   // Runtime 完整初始化流程
   initialize: (
@@ -539,10 +558,11 @@ export interface ElectronAPI extends DesktopMascotHostAPI, DesktopMascotTaskHost
 
   // 后端服务管理
   backendStart: (retry?: boolean) => Promise<InstallStageResult>
-  backendRestart: (reason?: 'manual' | 'recovery') => Promise<InstallStageResult>
+  backendRestart: (reason?: 'manual' | 'recovery' | 'update') => Promise<InstallStageResult>
   backendStatus: () => Promise<BackendStatus>
   checkRuntimeBackendUpdate: () => Promise<{
     updateAvailable: boolean
+    precheckError?: string
     staged?: boolean
     currentCommit?: string
     remoteCommit?: string

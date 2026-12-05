@@ -1,19 +1,22 @@
 """跨模块公共契约；端点专用请求与响应在所属 API 模块声明。"""
 
+import base64
+import binascii
 import math
 import re
-from collections.abc import Mapping
-from datetime import date
+from collections.abc import Iterator, Mapping
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Dict,
     Generic,
     List,
     Literal,
-    NamedTuple,
     Optional,
+    Self,
     TypeVar,
     Union,
 )
@@ -25,15 +28,111 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
-    ValidationInfo,
+    StringConstraints,
+    ValidationError,
     WithJsonSchema,
     field_validator,
+    model_serializer,
+    model_validator,
 )
 
-from app.config.wire import config_contract
-from app.models.task import TaskItem, TaskMode, TaskParams, TaskTriggerReason
+from app.config.errors import ConfigAggregateError
+from app.config.fields.hints import HostBlockName
+from app.config.wire import ConfigPayload, config_contract
+
+# 这是已发布 wheel 的兼容导出。锁表随正式发版升上、新 wheel 不再导入这些符号之后才能删。
+from app.models.hsr_compat_schema import (
+    HSRCapabilitiesData,
+    HSRCapabilityAdapter,
+    HSRCapabilityTask,
+    HSRCloudLoginData,
+    HSRDynamicStageCategory,
+    HSRDynamicStageM7A,
+    HSRDynamicStageOption,
+    HSRDynamicStageSRA,
+    HSRManagedConfigData,
+    HSRManagedDroppedOverride,
+    HSRManagedField,
+    HSRManagedFieldVisibleWhen,
+    HSRManagedForm,
+    HSRManagedTask,
+    HSRSRAProfile,
+    HSRSRAProfilesData,
+    HSRStageOptionsData,
+    HSRUpdateData,
+)
+from app.models.task import (
+    MaintenanceTargets,
+    TaskItem,
+    TaskMode,
+    TaskParams,
+    TaskTriggerReason,
+)
 from app.utils import MSS_DEFAULT_TRIBULATION_STAGE, MSS_TRIBULATION_STAGES
 from app.utils.contracts.power import PowerSignal
+
+
+class DownloadRequest(BaseModel):
+    """文件需求；自定义 key 替代 URL 定位资源，内容身份仍按 rid、哈希、null 确定。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    url: str
+    key: str | None = Field(default=None, min_length=1)
+    rid: str | None = None
+    content_hash: str | None = None
+    downloader: Literal["builtin", "fluxdown"] | None = None
+
+    @property
+    def cache_key(self) -> str:
+        """返回资源的稳定查找键，未指定自定义 key 时保持按原始 URL 管理。"""
+        return self.key if self.key is not None else self.url
+
+    @property
+    def identity(self) -> tuple[Literal["rid", "hash", "null"], str | None]:
+        """按 rid、内容哈希、空身份的优先级确定下载文件身份，供缓存复用和变更重下载判断。"""
+        if self.rid is not None:
+            return ("rid", self.rid)
+        if self.content_hash is not None:
+            return ("hash", self.content_hash)
+        return ("null", None)
+
+
+class PluginInstallation(BaseModel):
+    """插件安装的跨进程结果；准备完成仍须等待新进程加载确认。"""
+
+    installationId: UUID
+    metaId: UUID
+    packageName: str
+    pluginName: str
+    version: str
+    state: Literal["waiting_restart", "applying", "succeeded", "failed"]
+    message: str | None = None
+
+
+class DownloadSnapshot(BaseModel):
+    """下载中心的可重复读取快照，不消费背景结果。"""
+
+    url: str
+    key: str | None = None
+    identity_type: Literal["rid", "hash", "null"]
+    identity: str | None
+    generation: str | None = None
+    state: Literal[
+        "not_found",
+        "pending",
+        "running",
+        "retrying",
+        "succeeded",
+        "failed",
+        "cancelling",
+        "cancelled",
+    ]
+    path: str | None = None
+    error_code: str | None = None
+    writer_unconfirmed: bool = False
+    downloaded: int = 0
+    total: int = 0
+    speed: float = 0
 
 
 class TaskSelectionNode(BaseModel):
@@ -59,7 +158,10 @@ type TaskRequirements = (
     | Mapping[str, TaskSelectionNode | Mapping[str, object]]
 )
 
-TaskTreeData = config_contract(TaskItem, include_collections=True)
+if TYPE_CHECKING:
+    TaskTreeData = ConfigPayload[TaskItem]
+else:
+    TaskTreeData = config_contract(TaskItem, include_collections=True)
 
 
 type HistoryCounterValue = int | float | dict[str, HistoryCounterValue]
@@ -69,6 +171,7 @@ class McpStatusData(BaseModel):
     """MCP 的 HTTP 快照与 WS 进度共用契约；revision 在同一进程内单调递增。"""
 
     enabled: bool
+    environmentEnabled: bool = Field(description="启动环境是否允许启用 MCP")
     state: Literal["skipped", "pending", "running", "ready", "failed", "cancelled"]
     stage: Literal["importing", "building", "validating", "mounting"] | None
     startedAt: AwareDatetime | None
@@ -127,6 +230,7 @@ class HistoryCounterStatistic(BaseModel):
 
 HistoryJsonValue = Annotated[
     JsonValue,
+    ValidationError,
     WithJsonSchema(
         {
             "anyOf": [
@@ -292,6 +396,225 @@ class OutBase(BaseModel):
     message: str = Field(default="操作成功", description="操作消息")
 
 
+def _config_update_issues(
+    error: Exception, field_path: tuple[str, str] | None = None
+) -> Iterator[tuple[tuple[str | int, ...], str]]:
+    """冷态校验给出完整路径，热态赋值使用提交时的字段坐标。"""
+    if isinstance(error, ConfigAggregateError):
+        for cause in error.errors:
+            yield from _config_update_issues(cause, error.field_path or field_path)
+    elif isinstance(error, ValidationError):
+        for issue in error.errors(
+            include_input=False, include_context=False, include_url=False
+        ):
+            yield field_path or issue["loc"], issue["msg"]
+    else:
+        yield (), str(error)
+
+
+class ConfigUpdateOut(OutBase):
+    fieldErrors: dict[str, str] = Field(
+        default_factory=dict, description="按 group.field 定位的校验错误"
+    )
+
+    @classmethod
+    def from_validation_error(
+        cls, error: ValidationError | ConfigAggregateError, *, code: int
+    ) -> Self:
+        messages: list[str] = []
+        fields: dict[str, list[str]] = {}
+        for path, message in _config_update_issues(error):
+            label = ".".join(map(str, path))
+            messages.append(f"{label}: {message}" if label else message)
+            if len(path) >= 2:
+                fields.setdefault(f"{path[0]}.{path[1]}", []).append(message)
+        return cls(
+            code=code,
+            status="error",
+            message="\n".join(messages) or str(error),
+            fieldErrors={key: "\n".join(items) for key, items in fields.items()},
+        )
+
+
+class BackupTargetHint(BaseModel):
+    editorEvents: list[Literal["enter", "save", "leave"]] = Field(
+        default_factory=lambda: ["enter", "save"]
+    )
+    key: str
+    kind: Literal["user", "script"]
+
+
+class PanelArtifactInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    entry: str
+    panelApi: int = Field(gt=0)
+    styles: list[str] = Field(default_factory=list)
+
+
+class PanelBinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    surface: Literal[
+        "script", "setup", "user", "plan", "settings", "notification", "extra", "tools"
+    ]
+    page: str
+    scriptType: str | None = None
+    planType: str | None = None
+    channel: str | None = None
+
+
+class FrontendSurfaceMount(BaseModel):
+    pageId: str
+    pluginName: str
+    revision: str
+    activationId: str
+    artifacts: dict[str, PanelArtifactInfo]
+
+
+class HostBlockOut(BaseModel):
+    kind: Literal["host"] = "host"
+    name: HostBlockName
+    maintenanceTargets: MaintenanceTargets | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        document = handler(self)
+        if self.maintenanceTargets is None:
+            document.pop("maintenanceTargets", None)
+        return document
+
+
+class DeclarativeBlockOut(BaseModel):
+    kind: Literal["declarative"] = "declarative"
+    groups: list[str]
+
+
+class PluginBlockOut(BaseModel):
+    kind: Literal["plugin"] = "plugin"
+    pageId: str
+    fallbackGroups: list[str]
+    mount: FrontendSurfaceMount | None = None
+
+
+ConfigBlockOut = Annotated[
+    HostBlockOut | DeclarativeBlockOut | PluginBlockOut,
+    Field(discriminator="kind"),
+]
+
+
+class ConfigEditorContext(BaseModel):
+    """单项编辑的身份及宿主能力；字段提示由配置节点的 ui 提供。"""
+
+    autoSave: bool = False
+
+    configUid: str
+    locked: bool = False
+    i18nNamespace: str | None = None
+    pluginName: str | None = None
+    backupTargets: list[BackupTargetHint] = Field(default_factory=list)
+    nativeSession: Literal["view", "config"] | None = None
+    frontendSurfaces: dict[str, FrontendSurfaceMount] = Field(default_factory=dict)
+    extraPages: dict[str, FrontendSurfaceMount] = Field(default_factory=dict)
+    blocks: list[ConfigBlockOut] | None = None
+
+
+class ConfigSnapshotOut(OutBase):
+    """配置快照及其 Entry / Collection 订阅来源。"""
+
+    uiSources: list[UUID] = Field(default_factory=list)
+
+
+class DeclarativeConfigGetOut(ConfigSnapshotOut):
+    """详情附带编辑上下文，列表与详情均直接携带配置节点的 ui。"""
+
+    editor: ConfigEditorContext | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        document = handler(self)
+        if self.editor is None:
+            document.pop("editor", None)
+        return document
+
+
+class ConfigBackupItemOut(BaseModel):
+    """配置备份条目"""
+
+    time: str = Field(..., description="备份时间戳（目录名，如 20260910-104500）")
+    base: Optional[str] = Field(
+        default=None,
+        description="备份时点的 base 来源（shared/independent/native）；无标注（旧版备份或未声明来源）为 null",
+    )
+
+
+class ConfigBackupListOut(OutBase):
+    data: List[ConfigBackupItemOut] = Field(..., description="备份列表（时间倒序）")
+    base: Optional[str] = Field(
+        default=None,
+        description="当前 base 来源（shared/independent/native）；无来源概念（非 base 专项）为 null",
+    )
+
+
+class ConfigBackupRestoreIn(BaseModel):
+    """把指定备份恢复到目标位置（target 取值由专项池定义）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str | None = Field(default=None, description="目标账号ID，托管级池可省略")
+    time: str = Field(..., description="备份时间戳")
+    target: str = Field(
+        ...,
+        description="恢复目标（如 zzz-od 的 mas/onedragon、ok-nte 的 mas/native）；非法值返回 400",
+    )
+    force: bool = Field(
+        default=False,
+        description="源配置损坏时是否强制恢复（False 时返回 409 由前端二次确认，True 跳过损坏文件相关的保护步骤）",
+    )
+
+
+class ConfigBackupRestoreOut(OutBase):
+    target: str = Field(..., description="实际执行的恢复目标")
+
+
+class ConfigBackupEnsureIn(BaseModel):
+    """按需归档目标池当前配置（编辑界面进入/退出时机，指纹去重）"""
+
+    scriptId: str = Field(..., description="所属托管ID")
+    userId: str | None = Field(default=None, description="目标账号ID，托管级池可省略")
+    target: str = Field(..., description="归档目标（取值由专项池定义）")
+
+
+class ConfigBackupEnsureOut(OutBase):
+    created: bool = Field(
+        ..., description="本次是否新建了归档（False=指纹无变化跳过或无可归档内容）"
+    )
+    time: str = Field(..., description="最新备份时间戳（无任何备份为空串）")
+
+
+class ConfigBackupPreviewOut(OutBase):
+    """备份配置摘要（预览用，纯读不恢复；载荷结构由专项定义）"""
+
+    time: str = Field(..., description="备份时间戳")
+    target: str = Field(..., description="备份类别")
+    data: dict = Field(
+        ...,
+        description="专项预览载荷（如 zzz-od 的 info/account/tasks/instances 或 ok-nte 的 files）",
+    )
+
+
+class ConfigBackupFileOut(OutBase):
+    """备份内文本文件内容（只读；路径限归档内相对路径，防穿越）"""
+
+    time: str = Field(..., description="备份时间戳")
+    target: str = Field(..., description="备份类别")
+    path: str = Field(..., description="归档内相对路径（如 M7A/config.yaml）")
+    size: int = Field(..., description="文件字节数")
+    content: str = Field(
+        ...,
+        description="文本内容（utf-8 兼容 BOM 读取，无法解码部分以替换符呈现；超出大小上限返回 400）",
+    )
+
+
 class TagItem(BaseModel):
     text: str = Field(..., description="标签文本")
     color: Literal[
@@ -370,7 +693,7 @@ class EmulatorDeleteIn(BaseModel):
     emulatorId: str = Field(..., description="模拟器 ID")
 
 
-PlanComboxConsumer = Literal["maa", "maaend", "baah", "mss", "universal", "oknte"]
+PlanComboxConsumer = Literal["maaend", "mss", "universal", "oknte", "okww"]
 
 
 class MaaEndAutoEssencePlanKey(BaseModel):
@@ -416,186 +739,6 @@ class MaaEndProtocolSpacePlanKey(BaseModel):
 MaaEndPlanKey = MaaEndProtocolSpacePlanKey | MaaEndAutoEssencePlanKey
 
 
-class BAAHSlotRule(NamedTuple):
-    """BAAH 计划表某一位的取值规则。
-
-    六个字段都是「三位一组」的整数列表，位置含义随字段而变（序号、地区、关卡、
-    次数、开关），同一位在不同字段上的合法范围也不同，所以逐位列出规则表，
-    校验与修正都从这张表读，避免两边各写一份后漂移。
-    """
-
-    title: str  # 这一位的中文名，报错信息里用
-    minimum: int  # 允许的最小值
-    maximum: Optional[int] = None  # 允许的最大值，None 表示不设上限
-    allowed: tuple[int, ...] = ()  # 区间之外额外允许的取值（如关卡位的 -1）
-    fallback: Optional[int] = None
-
-
-BAAH_PLAN_KEY_SLOT_RULES: dict[str, tuple[BAAHSlotRule, ...]] = {
-    "Event": (
-        BAAHSlotRule("活动关卡序号", minimum=1),
-        BAAHSlotRule("活动扫荡次数", minimum=-1),
-        BAAHSlotRule("活动关卡开关", minimum=0, maximum=1, fallback=1),
-    ),
-    "Wanted": (
-        BAAHSlotRule("地区", minimum=1, maximum=3),
-        BAAHSlotRule("关卡", minimum=1, allowed=(-1,)),
-        BAAHSlotRule("扫荡次数", minimum=-1),
-        BAAHSlotRule("开关", minimum=0, maximum=1, fallback=1),
-    ),
-    "Special": (
-        BAAHSlotRule("地区", minimum=1, maximum=2),
-        BAAHSlotRule("关卡", minimum=1, allowed=(-1,)),
-        BAAHSlotRule("扫荡次数", minimum=-1),
-        BAAHSlotRule("开关", minimum=0, maximum=1, fallback=1),
-    ),
-    "Exchange": (
-        BAAHSlotRule("学院", minimum=1, maximum=3),
-        BAAHSlotRule("关卡", minimum=1, allowed=(-1,)),
-        BAAHSlotRule("扫荡次数", minimum=-1),
-        BAAHSlotRule("开关", minimum=0, maximum=1, fallback=1),
-    ),
-    "Hard": (
-        BAAHSlotRule("章节", minimum=1),
-        BAAHSlotRule("关卡", minimum=1),
-        BAAHSlotRule("扫荡次数", minimum=-1),
-        BAAHSlotRule("开关", minimum=0, maximum=1, fallback=1),
-    ),
-    "Normal": (
-        BAAHSlotRule("章节", minimum=1),
-        BAAHSlotRule("关卡", minimum=1),
-        BAAHSlotRule("扫荡次数", minimum=-1),
-        BAAHSlotRule("开关", minimum=0, maximum=1, fallback=1),
-    ),
-}
-
-
-def _baah_slot_expected(rule: BAAHSlotRule) -> str:
-    """把一位的合法取值说成一句人话，用于校验报错。"""
-
-    if rule.allowed:
-        extra = "、".join(str(item) for item in rule.allowed)
-        return f"只能填 {extra} 或不小于 {rule.minimum}"
-    if rule.maximum is None:
-        return f"必须不小于 {rule.minimum}"
-    if rule.minimum == rule.maximum:
-        return f"只能是 {rule.minimum}"
-    return f"只能填 {rule.minimum} 到 {rule.maximum}"
-
-
-def baah_plan_slot_error(field: str, index: int, value: int) -> Optional[str]:
-    """该位不合法时返回完整的中文原因（含字段、位次与期望取值），合法返回 None。"""
-
-    rules = BAAH_PLAN_KEY_SLOT_RULES.get(field)
-    # 列表比规则表短是合法的（可选位可以缺省），超出规则表的位不做判断。
-    if rules is None or index >= len(rules):
-        return None
-
-    rule = rules[index]
-    if value in rule.allowed:
-        return None
-    if value < rule.minimum or (rule.maximum is not None and value > rule.maximum):
-        return (
-            f"{field} 第 {index + 1} 位（{rule.title}）{_baah_slot_expected(rule)}，"
-            f"当前为 {value}"
-        )
-    return None
-
-
-def fix_baah_plan_slot(field: str, index: int, value: int) -> int:
-    """把越界的一位修正到最近的合法值，规则表里没有的位原样返回。"""
-
-    rules = BAAH_PLAN_KEY_SLOT_RULES.get(field)
-    if rules is None or index >= len(rules):
-        return value
-
-    rule = rules[index]
-    if value in rule.allowed:
-        return value
-    if value < rule.minimum:
-        return rule.minimum if rule.fallback is None else rule.fallback
-    if rule.maximum is not None and value > rule.maximum:
-        return rule.maximum if rule.fallback is None else rule.fallback
-    return value
-
-
-BAAH_PLAN_KEY_MIN_LENGTH = 2
-
-
-class BAAHPlanKey(BaseModel):
-    """BAAH 计划表某一天要打的关卡。
-
-    五类非活动关卡各自有三种状态，缺一不可地区分：
-    缺席（字段不在 key 里）＝今天这一类不干预，BAAH 沿用自己配置文件里的关卡与开关；
-    空数组＝今天不打这一类；有值（如 ``[3, -1, 1]``）＝今天按这个参数打这一类。
-    因此默认值是 ``None`` 而不是某套具体关卡：补成默认值会把「不干预」静默变成
-    「按默认关卡打」。
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    # 只兼容旧客户端的输入；配置加载和保存时移除，运行期不再从计划表下发活动关卡。
-    Event: Optional[list[int]] = Field(
-        default=None,
-        max_length=3,
-        description="活动关卡：关卡序号、扫荡次数；缺席表示今天不干预这一类",
-    )
-    Wanted: Optional[list[int]] = Field(
-        default=None,
-        max_length=4,
-        description="悬赏通缉：地区、关卡、次数；缺席表示今天不干预这一类",
-    )
-    Special: Optional[list[int]] = Field(
-        default=None,
-        max_length=4,
-        description="特殊任务：地区、关卡、次数；缺席表示今天不干预这一类",
-    )
-    Exchange: Optional[list[int]] = Field(
-        default=None,
-        max_length=4,
-        description="学园交流会：学院、关卡、次数；缺席表示今天不干预这一类",
-    )
-    Hard: Optional[list[int]] = Field(
-        default=None,
-        max_length=4,
-        description="困难图扫荡：章节、关卡、次数；缺席表示今天不干预这一类",
-    )
-    Normal: Optional[list[int]] = Field(
-        default=None,
-        max_length=4,
-        description="普通图扫荡：章节、关卡、次数；缺席表示今天不干预这一类",
-    )
-
-    @field_validator("Event", "Wanted", "Special", "Exchange", "Hard", "Normal")
-    @classmethod
-    def validate_slot_values(
-        cls, value: Optional[list[int]], info: ValidationInfo
-    ) -> Optional[list[int]]:
-        """逐位校验取值，并检查非空值的长度下限。
-
-        只限制长度挡不住负数与 0，而它们会被原样传给 BAAH：悬赏通缉/特殊任务/
-        学园交流会的关卡位 0 会让上游提示「关卡序号为0，无法扫荡」，困难图与普通
-        图的关卡位走滚动选择，负数算不出坐标。规则表见 BAAH_PLAN_KEY_SLOT_RULES。
-
-        ``None``（缺席）与空数组（今天不打这一类）都是合法取值，直接放行。
-        """
-
-        if value is None or len(value) == 0:
-            return value
-
-        if len(value) < BAAH_PLAN_KEY_MIN_LENGTH:
-            raise ValueError(
-                f"{info.field_name} 至少要写 {BAAH_PLAN_KEY_MIN_LENGTH} 位"
-                f"（每一位含义固定），当前为 {value}"
-            )
-
-        for index, item in enumerate(value):
-            error = baah_plan_slot_error(info.field_name, index, item)
-            if error is not None:
-                raise ValueError(error)
-        return value
-
-
 class WSEnvelope(BaseModel):
     """主 WebSocket 统一消息信封, 前后端均按 id + type 路由"""
 
@@ -627,6 +770,9 @@ class WSTaskNoticeData(BaseModel):
     """任务提示消息数据 (type=task.notice)"""
 
     level: Literal["info", "warning", "error"] = Field(..., description="提示级别")
+    sourceScriptType: str | None = Field(
+        default=None, description="实际发出提示的专项类型"
+    )
     message: str = Field(..., description="提示内容")
     messageKey: Optional[str] = Field(
         default=None, description="可选的前端翻译键；旧客户端仍使用 message"
@@ -638,11 +784,11 @@ class WSTaskConfigDiscardedData(BaseModel):
 
     reason 是机器可读原因，正文由前端按语言本地化：structure=队列结构或配置
     方案与基线不一致, unreadable=读取落盘配置失败, not_written=原生程序没写出
-    完整配置。
+    完整配置，timeout=会话超时，closed=用户放弃改动。
     """
 
-    reason: Literal["structure", "unreadable", "not_written"] = Field(
-        ..., description="丢弃原因"
+    reason: Literal["structure", "unreadable", "not_written", "timeout", "closed"] = (
+        Field(..., description="丢弃原因")
     )
 
 
@@ -654,6 +800,75 @@ class WSSystemNoticeData(BaseModel):
     lines: List[str] = Field(default_factory=list, description="正文，每项一行")
     titleKey: Optional[str] = Field(default=None, description="可选标题词表键")
     lineKeys: List[str] = Field(default_factory=list, description="可选正文词表键")
+
+
+type PluginWsMessageKind = Literal["completed", "failed", "error"]
+type PluginWsImageMimeType = Literal[
+    "image/png", "image/jpeg", "image/webp", "image/gif"
+]
+MAX_PLUGIN_WS_IMAGE_BYTES = 2 * 1024 * 1024
+_MAX_PLUGIN_WS_IMAGE_BASE64 = 4 * ((MAX_PLUGIN_WS_IMAGE_BYTES + 2) // 3)
+
+
+class WSPluginMessageImageData(BaseModel):
+    """插件消息附带的栅格图片。"""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+    mimeType: PluginWsImageMimeType
+    dataUrl: str
+    alt: str | None = None
+
+    @staticmethod
+    def detect_mime_type(data: bytes) -> PluginWsImageMimeType:
+        """通过图片文件签名识别中继支持的 MIME 类型。"""
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return "image/gif"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return "image/webp"
+        raise ValueError("插件消息图片仅支持 PNG、JPEG、WebP 或 GIF")
+
+    @model_validator(mode="after")
+    def validate_data_url(self) -> Self:
+        header, _, payload = self.dataUrl.partition(",")
+        if header != f"data:{self.mimeType};base64":
+            raise ValueError("插件消息图片的 data URL 与 MIME 类型不匹配")
+        if len(payload) > _MAX_PLUGIN_WS_IMAGE_BASE64:
+            raise ValueError("插件消息图片不能超过 2 MiB")
+        if len(payload) % 4 or re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", payload) is None:
+            raise ValueError("插件消息图片的 Base64 数据无效")
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("插件消息图片的 Base64 数据无效") from exc
+        if len(raw) > MAX_PLUGIN_WS_IMAGE_BYTES:
+            raise ValueError("插件消息图片不能超过 2 MiB")
+        if self.detect_mime_type(raw) != self.mimeType:
+            raise ValueError("插件消息图片的文件签名与 MIME 类型不匹配")
+        return self
+
+
+class WSPluginMessageData(BaseModel):
+    """插件完成、失败或错误通知 (type=plugin.message, id=Plugin)。"""
+
+    pluginId: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    projectName: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    kind: PluginWsMessageKind
+    date: str = Field(description="带时区的 ISO 8601 UTC 日期时间")
+    content: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
+    image: WSPluginMessageImageData | None = None
+
+    @field_validator("date")
+    @classmethod
+    def validate_utc_date(cls, value: str) -> str:
+        if datetime.fromisoformat(value).utcoffset() != timedelta(0):
+            raise ValueError("插件消息日期必须是带时区的 ISO 8601 UTC 日期时间")
+        return value
 
 
 class WSEmulatorOperationData(BaseModel):
@@ -722,6 +937,7 @@ class TaskRuntimeSnapshotItem(BaseModel):
 
     task: TaskTreeData
     taskId: str = Field(..., description="任务 ID")
+    targetId: str | None = Field(default=None, description="可重跑的队列或单个托管 ID")
     mode: TaskMode = Field(
         ..., description="脚本执行模式; 循环运行的脚本同样按 AutoProxy 执行"
     )
@@ -760,7 +976,7 @@ class TaskStatusOut(OutBase):
     """按 taskId 单点查询一个任务的状态, 不携带日志。"""
 
     taskId: str = Field(..., description="任务 ID")
-    status: Literal["running", "success", "error", "cancelled"] = Field(
+    status: Literal["running", "success", "error", "cancelled"] = Field(  # pyright: ignore[reportIncompatibleVariableOverride]
         ..., description="任务状态; running 为运行中, 其余为终态"
     )
     detail: Optional[str] = Field(default=None, description="任务结果描述")
@@ -810,6 +1026,7 @@ class WSTaskCreatedData(BaseModel):
 
     trigger: TaskTriggerReason = TaskTriggerReason.MANUAL
     taskId: str = Field(..., description="新任务ID")
+    targetId: str | None = Field(default=None, description="可重跑的队列或单个托管 ID")
     mode: TaskMode = Field(..., description="任务模式, 与创建请求一致")
     scripts: List[WSTaskScriptIdentityData] = Field(
         default_factory=list, description="任务关联的托管静态标识"
@@ -969,229 +1186,6 @@ class WSUpdateFailedData(BaseModel):
     message: str = Field(..., description="失败原因")
 
 
-class HSRDynamicStageM7A(BaseModel):
-    instanceType: Optional[str] = Field(default=None, description="M7A 副本类型")
-    instanceName: Optional[str] = Field(default=None, description="M7A 副本名称")
-
-
-class HSRDynamicStageSRA(BaseModel):
-    id: Optional[str] = Field(default=None, description="SRA 体力任务 ID")
-    level: Optional[int] = Field(default=None, description="SRA 体力任务层级")
-
-
-class HSRDynamicStageOption(BaseModel):
-    label: str = Field(..., description="副本展示名称")
-    detail: Optional[str] = Field(default=None, description="副本说明")
-    value: str = Field(..., description="副本选项值")
-    categoryKey: str = Field(..., description="副本分类键")
-    categoryLabel: str = Field(..., description="副本分类名称")
-    cost: Optional[int] = Field(default=None, description="单次体力消耗")
-    maxCount: Optional[int] = Field(default=None, description="最大执行次数")
-    m7a: Optional[HSRDynamicStageM7A] = Field(default=None, description="M7A 原生字段")
-    sra: Optional[HSRDynamicStageSRA] = Field(default=None, description="SRA 原生字段")
-
-
-class HSRDynamicStageCategory(BaseModel):
-    categoryKey: str = Field(..., description="副本分类键")
-    categoryLabel: str = Field(..., description="副本分类名称")
-    cost: Optional[int] = Field(default=None, description="单次体力消耗")
-    maxCount: Optional[int] = Field(default=None, description="最大执行次数")
-    options: List[HSRDynamicStageOption] = Field(
-        default_factory=list, description="副本选项列表"
-    )
-
-
-class HSRStageOptionsData(BaseModel):
-    engine: Literal["M7A", "SRA"] = Field(..., description="体力副本执行脚本")
-    source: Optional[str] = Field(default=None, description="选项来源文件或目录")
-    categories: List[HSRDynamicStageCategory] = Field(
-        default_factory=list, description="体力副本分类列表"
-    )
-
-
-class HSRCapabilityTask(BaseModel):
-    key: str = Field(..., description="任务键")
-    name: str = Field(..., description="任务名称")
-    phase: Literal["daily", "weekly"] = Field(..., description="任务阶段")
-    description: str = Field(default="", description="任务说明")
-    engines: List[Literal["M7A", "SRA"]] = Field(
-        default_factory=list, description="支持的执行引擎"
-    )
-    strategies: Dict[str, List[str]] = Field(
-        default_factory=dict, description="引擎策略"
-    )
-
-
-class HSRCapabilityAdapter(BaseModel):
-    engine: Literal["M7A", "SRA"] = Field(..., description="原生脚本引擎")
-    display_name: str = Field(..., description="引擎展示名称")
-    version: Optional[str] = Field(default=None, description="引擎版本")
-    capabilities: Dict[str, Any] = Field(
-        default_factory=dict, description="引擎能力集合"
-    )
-    ready: bool = Field(default=False, description="引擎是否就绪")
-    ready_reason: Optional[str] = Field(default=None, description="引擎状态说明")
-
-
-class HSRCapabilitiesData(BaseModel):
-    revision: str = Field(default="old-dev", description="契约版本")
-    available: bool = Field(default=False, description="HSR 是否可用")
-    unavailable_reason: Optional[str] = Field(default=None, description="不可用原因")
-    candidate_engines: List[Literal["M7A", "SRA"]] = Field(
-        default_factory=lambda: ["M7A", "SRA"], description="候代引擎"
-    )
-    configured_engines: List[Literal["M7A", "SRA"]] = Field(
-        default_factory=list, description="已配置引擎"
-    )
-    effective_engines: List[Literal["M7A", "SRA"]] = Field(
-        default_factory=list, description="有效引擎"
-    )
-    adapters: List[HSRCapabilityAdapter] = Field(
-        default_factory=list, description="引擎适配器"
-    )
-    tasks: List[HSRCapabilityTask] = Field(default_factory=list, description="任务列表")
-    warnings: List[str] = Field(default_factory=list, description="兼容性警告")
-    browser: Optional[Dict[str, Any]] = Field(default=None, description="浏览器能力")
-
-
-class HSRUpdateData(BaseModel):
-    engine: Literal["M7A", "SRA"] = Field(..., description="外部脚本引擎")
-    checked: bool = Field(default=False, description="是否成功查到版本信息")
-    updated: bool = Field(default=False, description="本次是否真的完成了更新")
-    current_version: Optional[str] = Field(default=None, description="当前已安装版本")
-    latest_version: Optional[str] = Field(default=None, description="可用的最新版本")
-    update_available: bool = Field(default=False, description="是否有新版本")
-    installable: bool = Field(
-        default=False, description="新版本能否从当前下载源安装（CDK 失效时为假）"
-    )
-    message: str = Field(default="", description="面向用户的结果说明")
-
-
-class HSRCloudLoginData(BaseModel):
-    logged_in: bool = Field(default=False, description="是否确认已登录")
-    last_login: Optional[str] = Field(
-        default=None, description="本次确认已登录的时间（ISO 8601）"
-    )
-    message: str = Field(default="", description="面向用户的结果说明")
-
-
-class HSRManagedFieldVisibleWhen(BaseModel):
-    key: str = Field(..., description="依赖的同模块字段键")
-    values: List[Any] = Field(
-        default_factory=list, description="该字段取这些值之一时才显示"
-    )
-
-
-class HSRManagedField(BaseModel):
-    key: str = Field(..., description="字段键")
-    label: str = Field(default="", description="字段名称")
-    type: str = Field(default="string", description="字段类型")
-    value: Any = Field(default=None, description="字段当前值")
-    description: Optional[str] = Field(default=None, description="字段说明")
-    options: List[Any] = Field(default_factory=list, description="字段选项")
-    minimum: Optional[float] = Field(default=None, description="最小值")
-    maximum: Optional[float] = Field(default=None, description="最大值")
-    readonly: bool = Field(default=False, description="是否只读")
-    group: Literal[
-        "common", "team", "support", "activity", "replenish", "reroll", "misc"
-    ] = Field(
-        default="common",
-        description="字段分组：common 平铺，其余各成一个默认收起的折叠面板",
-    )
-    overridden: bool = Field(
-        default=False,
-        description="当前计划（plan_owner 指向的那份）对该字段有生效中的覆盖值",
-    )
-    native_value: Any = Field(default=None, description="引擎原生配置里的值")
-    visible_when: Optional[HSRManagedFieldVisibleWhen] = Field(
-        default=None,
-        description="只有同模块同引擎里字段 key 的当前值在 values 中时才显示",
-    )
-
-
-class HSRManagedDroppedOverride(BaseModel):
-    key: str = Field(..., description="被忽略的 Managed.Options 覆盖键")
-    reason: Literal["unknown", "type"] = Field(
-        ...,
-        description=(
-            "忽略原因：unknown=当前原生配置没有该字段或该字段已不由 MAS 托管；"
-            "type=保存的值类型与原生配置不一致"
-        ),
-    )
-    value: Any = Field(default=None, description="用户保存的覆盖值")
-    message: str = Field(default="", description="人类可读说明")
-
-
-class HSRManagedForm(BaseModel):
-    key: Optional[str] = Field(default=None, description="任务键")
-    engine: Literal["M7A", "SRA"] = Field(..., description="表单引擎")
-    fields: List[HSRManagedField] = Field(default_factory=list, description="表单字段")
-    source: Optional[str] = Field(default=None, description="字段来源")
-    warnings: List[str] = Field(
-        default_factory=list,
-        description="表单级人类可读提示（如缺少配置说明文件），不含失效覆盖记录",
-    )
-    dropped_overrides: List[HSRManagedDroppedOverride] = Field(
-        default_factory=list,
-        description="在当前原生配置中失效、运行时会被忽略的 Managed.Options 覆盖值",
-    )
-
-
-class HSRManagedTask(BaseModel):
-    key: str = Field(..., description="任务键")
-    name: str = Field(..., description="任务名称")
-    phase: Literal["daily", "weekly"] = Field(..., description="任务阶段")
-    description: str = Field(default="", description="任务说明")
-    engines: List[Literal["M7A", "SRA"]] = Field(
-        default_factory=list, description="支持的执行引擎"
-    )
-    strategies: Dict[str, List[str]] = Field(
-        default_factory=dict, description="引擎策略"
-    )
-    forms: Dict[str, HSRManagedForm] = Field(
-        default_factory=dict, description="动态字段表单"
-    )
-
-
-class HSRManagedConfigData(BaseModel):
-    revision: str = Field(default="old-dev", description="契约版本")
-    plan_owner: Literal["script", "user"] = Field(
-        default="script",
-        description=(
-            "任务计划的归属：script=托管共享计划（保存到托管配置），"
-            "user=该账号自己的独立计划（保存到账号配置）"
-        ),
-    )
-    tasks: List[HSRManagedTask] = Field(default_factory=list, description="托管任务")
-    task_mapping: Dict[str, Literal["M7A", "SRA"]] = Field(
-        default_factory=dict, description="任务到引擎映射"
-    )
-    warnings: List[str] = Field(default_factory=list, description="兼容性警告")
-
-
-class HSRSRAProfile(BaseModel):
-    id: str = Field(..., description="档案 id（文件名，不含扩展名）")
-    path: str = Field(..., description="档案文件路径")
-    selected: bool = Field(default=False, description="是否为当前生效的档案")
-
-
-class HSRSRAProfilesData(BaseModel):
-    engine: Literal["SRA"] = Field(default="SRA", description="原生脚本引擎")
-    root: str = Field(..., description="档案目录（%APPDATA%/SRA/configs）")
-    available: bool = Field(
-        default=False, description="档案目录是否可读且至少有一份档案"
-    )
-    unavailable_reason: Optional[str] = Field(default=None, description="不可用原因")
-    configured: str = Field(default="", description="托管配置的档案 id；空串表示自动")
-    auto_id: str = Field(..., description="自动模式会选中的档案 id")
-    selected: str = Field(..., description="当前实际生效的档案 id")
-    fallback: bool = Field(
-        default=False, description="配置的档案不存在、已回退到自动选择"
-    )
-    fallback_reason: Optional[str] = Field(default=None, description="回退说明")
-    profiles: List[HSRSRAProfile] = Field(default_factory=list, description="可选档案")
-
-
 class MaaFWGamePackageData(BaseModel):
     reason: Literal["resolved", "not-found", "ambiguous"] = Field(
         ..., description="推断结果：唯一 / 没找到 / 多个互相矛盾"
@@ -1306,6 +1300,10 @@ class MaaFWOptionInputInfo(BaseModel):
     password: bool = Field(
         default=False, description="是否为密码 / 密钥字段（界面掩码，配置加密存储）"
     )
+    inputType: Literal["text", "file", "directory"] = Field(
+        default="text",
+        description="编辑控件类型（PI v2.10.5）：text 文本框，file / directory 为路径框加系统选择对话框",
+    )
 
 
 class MaaFWOptionHotkeyInfo(BaseModel):
@@ -1373,6 +1371,10 @@ class MaaFWPresetInfo(BaseModel):
     description: Optional[str] = Field(default=None, description="预设描述")
     taskCount: int = Field(default=0, description="预设声明任务数")
     checkedCount: int = Field(default=0, description="转换后勾选任务数")
+    controller: List[str] = Field(
+        default_factory=list,
+        description="适用控制器（PI v2.10.4），为空表示不限；当前控制器不在其中时界面不让应用",
+    )
     snapshot: MaaFWTaskSnapshot = Field(..., description="预设转换后的任务快照")
 
 
@@ -1666,7 +1668,7 @@ class WebhookGetIn(WebhookInBase):
 ConfigDataT = TypeVar("ConfigDataT")
 
 
-class WebhookGetOut(OutBase, Generic[ConfigDataT]):
+class WebhookGetOut(ConfigSnapshotOut, Generic[ConfigDataT]):
     index: List[WebhookIndexItem] = Field(..., description="Webhook索引列表")
     data: Dict[str, ConfigDataT] = Field(
         ..., description="Webhook数据字典, key来自于index列表的uid"
@@ -1729,6 +1731,17 @@ class UserDeleteIn(UserInBase):
 
 
 __all__ = [
+    "ConfigBackupItemOut",
+    "ConfigBackupListOut",
+    "ConfigBackupRestoreIn",
+    "ConfigBackupRestoreOut",
+    "ConfigBackupEnsureIn",
+    "ConfigBackupEnsureOut",
+    "ConfigBackupPreviewOut",
+    "ConfigBackupFileOut",
+    "PluginInstallation",
+    "DownloadRequest",
+    "DownloadSnapshot",
     "ScriptDeleteIn",
     "UserInBase",
     "UserDeleteIn",
@@ -1756,6 +1769,10 @@ __all__ = [
     "HistoryCleanupReport",
     "HistoryBackupSnapshot",
     "OutBase",
+    "ConfigUpdateOut",
+    "DeclarativeConfigGetOut",
+    "BackupTargetHint",
+    "ConfigEditorContext",
     "TagItem",
     "ComboBoxItem",
     "ComboBoxOut",
@@ -1768,16 +1785,12 @@ __all__ = [
     "MaaEndAutoEssencePlanKey",
     "MaaEndProtocolSpacePlanKey",
     "MaaEndPlanKey",
-    "BAAHSlotRule",
-    "BAAH_PLAN_KEY_SLOT_RULES",
-    "baah_plan_slot_error",
-    "fix_baah_plan_slot",
-    "BAAH_PLAN_KEY_MIN_LENGTH",
-    "BAAHPlanKey",
     "WSEnvelope",
     "WSTaskNoticeData",
     "WSTaskConfigDiscardedData",
     "WSSystemNoticeData",
+    "WSPluginMessageData",
+    "WSPluginMessageImageData",
     "WSAvdUpdateProgressData",
     "WSEmulatorOperationData",
     "WSTaskInfoUpdatedData",
@@ -1862,7 +1875,6 @@ __all__ = [
 
 PLAN_ROTATE_DAYS_DEFAULT = 7
 PLAN_ROTATE_DAYS_MAX = 31
-BAAH_PLAN_ROTATE_DAYS_DEFAULT = 3
 
 
 class OkNtePlanKey(BaseModel):

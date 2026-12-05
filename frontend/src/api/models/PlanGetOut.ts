@@ -2,6 +2,7 @@
 /* istanbul ignore file */
 /* tslint:disable */
 /* eslint-disable */
+import type { ConfigEditorContext } from './ConfigEditorContext';
 import type { PlanConfigData } from './PlanConfigData';
 import type { PlanIndexItem } from './PlanIndexItem';
 export type PlanGetOut = {
@@ -17,6 +18,8 @@ export type PlanGetOut = {
      * 操作消息
      */
     message?: string;
+    uiSources?: Array<string>;
+    editor?: (ConfigEditorContext | null);
     /**
      * 计划索引列表
      */

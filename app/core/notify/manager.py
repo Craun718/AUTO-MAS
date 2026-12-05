@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from functools import cached_property
@@ -75,6 +75,7 @@ from app.utils import get_logger
 
 if TYPE_CHECKING:
     from app.core.notify.task_report import PreparedTaskReport
+    from app.models.config import UserEntry
     from app.models.task import TaskItem
 
 logger = get_logger("通知编排")
@@ -242,7 +243,7 @@ class NotificationManager:
         self,
         *,
         payload: NotifyPayload,
-        user_config: UserNotificationConfig | None,
+        user_config: UserNotificationConfig | UserEntry | None,
         task_info: TaskItem,
         compact_summary: bool = False,
     ) -> DispatchResult:
@@ -303,11 +304,12 @@ class NotificationManager:
     async def send_user(
         self,
         payload: NotifyPayload,
-        user_config: NotificationSourceConfig,
+        user_config: NotificationSourceConfig | UserEntry,
         *,
         attempts: int = 1,
         retry_delay: float = 0,
     ) -> DispatchResult:
+        """将通知发送到指定用户配置所确定的目标，并按调用方给定次数和间隔重试，返回分发结果。"""
         return await self.dispatch(
             payload,
             [self.user_target(user_config)],
@@ -318,13 +320,14 @@ class NotificationManager:
     async def send_statistics(
         self,
         payload: NotifyPayload,
-        user_config: UserNotificationConfig | None,
+        user_config: UserNotificationConfig | UserEntry | None,
         *,
         global_empty_policy: EmptyPolicy = "send",
         compact_summary: bool = False,
         attempts: int = 1,
         retry_delay: float = 0,
     ) -> DispatchResult:
+        """按用户与全局统计通知策略构造目标，执行统计消息分发并返回各目标结果。"""
         return await self.dispatch(
             payload,
             self.statistic_targets(
@@ -353,7 +356,9 @@ class NotificationManager:
             system_timeout_seconds=system_timeout_seconds,
         )
 
-    def user_target(self, user_config: NotificationSourceConfig) -> NotifyTarget:
+    def user_target(
+        self, user_config: NotificationSourceConfig | UserEntry
+    ) -> NotifyTarget:
         """按账号配置构造独立通知目标。"""
         return self._resolve_target(
             config=user_config, scope="user", empty_policy="warn"
@@ -362,7 +367,7 @@ class NotificationManager:
     def _resolve_target(
         self,
         *,
-        config: NotificationSourceConfig,
+        config: NotificationSourceConfig | UserEntry,
         scope: str,
         empty_policy: EmptyPolicy,
         include_system: bool = False,
@@ -408,33 +413,34 @@ class NotificationManager:
 
     def user_statistic_targets(
         self,
-        user_config: UserNotificationConfig | None,
+        user_config: UserNotificationConfig | UserEntry | None,
     ) -> list[NotifyTarget]:
         """返回已启用统计通知的用户目标。"""
 
-        if (
-            user_config is None
-            or not user_config.Notify.Enabled
-            or not user_config.Notify.IfSendStatistic
+        if user_config is None:
+            return []
+        policy = TargetConfigView(user_config)
+        if not policy.get("Notify", "Enabled") or not policy.get(
+            "Notify", "IfSendStatistic"
         ):
             return []
         return [self.user_target(user_config)]
 
     def recruitment_targets(
         self,
-        user_config: RecruitmentNotificationConfig | None,
+        user_config: RecruitmentNotificationConfig | UserEntry | None,
     ) -> list[NotifyTarget]:
         """按全局和个人订阅准备喜报目标，不识别具体传输渠道。"""
 
         targets = []
         if Config.setting.Notify.IfSendSixStar:
             targets.append(self.global_target())
-        if (
-            user_config is not None
-            and user_config.Notify.Enabled
-            and user_config.Notify.IfSendSixStar
-        ):
-            targets.append(self.user_target(user_config))
+        if user_config is not None:
+            policy = TargetConfigView(user_config)
+            if policy.get("Notify", "Enabled") and policy.get(
+                "Notify", "IfSendSixStar"
+            ):
+                targets.append(self.user_target(user_config))
         return targets
 
     def failure_targets(
@@ -448,7 +454,7 @@ class NotificationManager:
 
     def statistic_targets(
         self,
-        user_config: UserNotificationConfig | None,
+        user_config: UserNotificationConfig | UserEntry | None,
         *,
         global_empty_policy: EmptyPolicy = "send",
         compact_summary: bool = False,
@@ -533,6 +539,7 @@ class NotificationManager:
         signature_sep: str = "\n\n",
         images: Sequence[NotificationImage] = (),
         include_system: bool = True,
+        on_accepted: Callable[[], None] | None = None,
     ) -> DispatchResult:
         """推送全局「代理结果」报告；签到合并和补发由报告协调器承担。
 
@@ -545,6 +552,7 @@ class NotificationManager:
             images: 随报告提供的图片资源。HTML 模板通过稳定资源 ID 引用需要展示的图片。
             include_system: 是否弹系统通知。本轮已由专门的通知弹过（如 MaaFW 的停服维护 /
                 需要更新）时传 False，免得同一件事弹两次。
+            on_accepted: 批次接管请求，或同步投递即将开始时调用。
         """
 
         logger.info(f"开始推送通知, 模式: 代理结果, 标题: {title}")
@@ -587,4 +595,5 @@ class NotificationManager:
                     include_system=include_system, system_timeout_seconds=10
                 )
             ],
+            on_accepted=on_accepted,
         )

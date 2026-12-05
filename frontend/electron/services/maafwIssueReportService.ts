@@ -3,6 +3,7 @@ import { readBackendDocument } from './backendConfig'
 import * as fs from 'fs'
 import * as path from 'path'
 import AdmZip = require('adm-zip')
+import { parse as parseJson5 } from 'json5'
 
 import { getLogger } from './logger'
 import { probeProjectRuntime } from './maafwProjectRuntimeProbe'
@@ -25,10 +26,6 @@ import {
 
 const logger = getLogger('MFW问题包')
 
-// 与 app/models/config.py 的 M9AConfig / MSSConfig 类名同步
-const M9A_CONFIG_TYPE = 'M9AConfig'
-const MSS_CONFIG_TYPE = 'MSSConfig'
-
 // 与 app/task/MaaFW/tools/embedded/embedded_project.py 的 embedded_copy_dir_name 同步：
 // 每个脚本的项目视图是 data/mfw/<脚本 uuid 去掉连字符的前 12 位>/
 const VIEW_DIR_NAME_LENGTH = 12
@@ -42,9 +39,7 @@ const RECENT_FAILED_RUN_COUNT = 3
 const MAX_ENTRY_BYTES = 64 * 1024 * 1024
 const MAX_ARCHIVE_BYTES = 160 * 1024 * 1024
 
-// history 目录按用户名分，不同脚本的同名用户会落进同一个目录。.worker.log 开头几行就有项目
-// 路径（MaaFramework 加载来源、资源路径），按它认领运行记录，改过用户名的旧记录也认得出。
-// 有视图之前的版本直接在导入来源（Info.Path）里跑，那时的记录按来源路径认
+// .worker.log 开头的项目视图路径带托管 ID。账号名和导入来源可以在重建托管后复用。
 const VIEW_PATH_PATTERN = /[\\/]mfw[\\/]([0-9a-f]{12})(?![0-9a-f])/i
 const WORKER_LOG_HEAD_BYTES = 64 * 1024
 
@@ -56,7 +51,7 @@ const IMPORT_LIST_PATTERN = /["']?import["']?\s*:\s*\[([^\]]*)\]/g
 const STRING_LITERAL_PATTERN = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g
 const MAX_INTERFACE_FILES = 64
 const SEALED_SECRET_PREFIX = 'mas-dpapi:'
-// 与 app/task/MaaFW/tools/embedded/option_secrets.py 的 LOG_REDACTION_MARKER 同步：有 password
+// 与 app/task/MaaFW/tools/embedded/run_redaction.py 的 LOG_REDACTION_MARKER 同步：有 password
 // 输入框的项目每次运行的 .worker.log 第一行以它开头，说明这次的 .worker.log / .maafw.log 写的时候
 // 就打过码
 const LOG_REDACTION_MARKER = '[MAS 日志打码]'
@@ -68,19 +63,21 @@ const DROPPED_CONFIG_KEYS = new Set(['Notify'])
 const MASKED_CONFIG_KEY_PATTERN =
   /^(?:Account|Notes|Arguments|ScriptBeforeTask|ScriptAfterTask|ProxyAddress)$|cdk/i
 
-export interface MaaFWIssueReportScript {
+interface MaaFWScript {
   uid: string
   /** ScriptConfig.json 里的配置类名，如 'MaaFWConfig' / 'M9AConfig' */
   type: string
   name: string
   projectLabel: string
-}
-
-interface MaaFWScript extends MaaFWIssueReportScript {
   dataRoot: string
   viewDirName: string
   config: Record<string, unknown>
-  userNames: string[]
+}
+
+interface ProjectGroup {
+  key: string
+  label: string
+  scripts: MaaFWScript[]
 }
 
 interface HistoryRun {
@@ -103,7 +100,6 @@ interface SelectedRun {
   run: HistoryRun
   result?: string
   success: boolean
-  matchedBy: 'projectPath' | 'userName'
 }
 
 interface IssueReportResult {
@@ -117,11 +113,6 @@ interface IssueReportResult {
 function viewDirNameOf(scriptId: string): string | undefined {
   const hex = scriptId.trim().replace(/-/g, '').toLowerCase()
   return /^[0-9a-f]{32}$/.test(hex) ? hex.slice(0, VIEW_DIR_NAME_LENGTH) : undefined
-}
-
-/** 路径比较用的形式：小写、正斜杠、无结尾斜杠。 */
-function pathKey(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 }
 
 function stringField(section: unknown, key: string): string {
@@ -142,8 +133,10 @@ function readHead(filePath: string, bytes: number): string {
   let fd: number | undefined
   try {
     fd = fs.openSync(filePath, 'r')
-    const buffer = Buffer.alloc(bytes)
-    const read = fs.readSync(fd, buffer, 0, bytes, 0)
+    // 列项目时要把 30 天内每次运行的主日志开头都读一遍，按文件实际大小分配，不每次都开满
+    const length = Math.min(bytes, fs.fstatSync(fd).size)
+    const buffer = Buffer.alloc(length)
+    const read = fs.readSync(fd, buffer, 0, length, 0)
     return buffer.subarray(0, read).toString('utf-8')
   } catch (error) {
     logger.debug(`读取文件开头失败: ${filePath}, ${String(error)}`)
@@ -162,24 +155,6 @@ function readHead(filePath: string, bytes: number): string {
 function isInside(parent: string, target: string): boolean {
   const relative = path.relative(parent, target)
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)
-}
-
-function userNamesOf(config: Record<string, unknown>): string[] {
-  const userData = config.UserData
-  if (!isRecord(userData) || !Array.isArray(userData.order)) {
-    return []
-  }
-
-  const names = new Set<string>()
-  for (const instance of userData.order) {
-    const uid = isRecord(instance) && typeof instance.uid === 'string' ? instance.uid : ''
-    const user = uid && isRecord(userData.data) ? userData.data[uid] : undefined
-    const name = isRecord(user) ? stringField(user.Info, 'Name') : ''
-    if (name) {
-      names.add(name)
-    }
-  }
-  return [...names]
 }
 
 function discoverMaaFWScripts(
@@ -216,7 +191,6 @@ function discoverMaaFWScripts(
         dataRoot,
         viewDirName,
         config,
-        userNames: userNamesOf(config),
       })
     }
   }
@@ -224,37 +198,62 @@ function discoverMaaFWScripts(
   return scripts
 }
 
-/** 设置页下拉用：列出指定配置类的脚本（配置类名由前端特调注册表给出）。 */
-export function listMaaFWIssueReportScripts(
-  appRoot: string,
-  configTypes: string[]
-): MaaFWIssueReportScript[] {
-  const accepted = new Set(configTypes)
-  return discoverMaaFWScripts(resolveDataRoots(appRoot), (_uid, type) => accepted.has(type)).map(
-    ({ uid, type, name, projectLabel }) => ({ uid, type, name, projectLabel })
-  )
+function viewDirOf(script: MaaFWScript): string {
+  return path.join(script.dataRoot, 'data', 'mfw', script.viewDirName)
 }
 
-function findMaaFWScript(appRoot: string, scriptId: string): MaaFWScript | undefined {
-  return discoverMaaFWScripts(resolveDataRoots(appRoot), uid => uid === scriptId)[0]
+/** 视图里 interface.json 顶层的 name 与 label（$ 开头的 i18n 键不算）；读不到返回 undefined。 */
+function readProjectIdentity(viewDir: string): { name: string; label: string } | undefined {
+  let parsed: unknown
+  try {
+    // interface 允许 JSON5（注释、键名不带引号）
+    parsed = parseJson5(
+      fs.readFileSync(path.join(viewDir, 'interface.json'), 'utf-8').replace(/^﻿/, '')
+    )
+  } catch {
+    return undefined
+  }
+  const name = stringField(parsed, 'name')
+  if (!name) {
+    return undefined
+  }
+  const label = stringField(parsed, 'label')
+  return { name, label: label.startsWith('$') ? '' : label }
 }
 
-/** 问题包默认文件名前缀：带上脚本名，一眼能看出是哪个脚本的包。 */
-export function maafwIssueReportFileNamePrefix(appRoot: string, scriptId: string): string {
-  const name = findMaaFWScript(appRoot, scriptId)?.name ?? ''
-  const safeName = name
-    .replace(/[\\/:*?"<>|\s]+/g, '_')
-    .replace(/^[._]+|[._]+$/g, '')
-    .slice(0, 40)
-  return safeName ? `MFW-${safeName}-logs` : 'MFW-logs'
+/** 按项目分组，组的顺序就是各组第一个脚本的顺序。 */
+function groupScriptsByProject(scripts: MaaFWScript[]): Map<string, ProjectGroup> {
+  const groups = new Map<string, ProjectGroup>()
+  const nameLabels = new Map<ProjectGroup, string>()
+  for (const script of scripts) {
+    const source = stringField(script.config.Info, 'Path')
+    const identity =
+      readProjectIdentity(viewDirOf(script)) ??
+      (path.isAbsolute(source) ? readProjectIdentity(source) : undefined)
+    // 项目信息不可读时仍可导出此托管的日志，避免把其他未知项目并到同一包内。
+    const key = identity ? identity.name.toLowerCase() : `unidentified:${script.uid}`
+    let group = groups.get(key)
+    if (!group) {
+      group = { key, label: '', scripts: [] }
+      groups.set(key, group)
+    }
+    group.scripts.push(script)
+    if (identity) {
+      group.label ||= identity.label
+      if (!nameLabels.has(group)) {
+        nameLabels.set(group, identity.name)
+      }
+    }
+  }
+  // 显示名：组里有 label 用 label，没有用 interface 的 name，都读不到用脚本名
+  for (const group of groups.values()) {
+    group.label ||=
+      nameLabels.get(group) ?? (group.scripts[0].projectLabel || group.scripts[0].name)
+  }
+  return groups
 }
 
-function scanHistoryRuns(
-  dataRoot: string,
-  state: CollectorState,
-  archiveRoot: string
-): HistoryRun[] {
-  const records = readReportHistory(state, dataRoot, archiveRoot)
+function historyRunsOf(dataRoot: string, records: HistoryRecordRow[]): HistoryRun[] {
   const dates = [...new Set(records.map(record => record.date))]
     .sort()
     .reverse()
@@ -283,6 +282,14 @@ function scanHistoryRuns(
     })
 }
 
+function scanHistoryRuns(
+  dataRoot: string,
+  state: CollectorState,
+  archiveRoot: string
+): HistoryRun[] {
+  return historyRunsOf(dataRoot, readReportHistory(state, dataRoot, archiveRoot))
+}
+
 function workerLogViewDirName(run: HistoryRun): string | null {
   if (run.viewDirName === undefined) {
     const head = run.workerLog ? readHead(run.workerLog, WORKER_LOG_HEAD_BYTES) : ''
@@ -299,57 +306,8 @@ function workerLogRedactedAtWrite(run: HistoryRun): boolean {
   return firstLine.includes(LOG_REDACTION_MARKER)
 }
 
-/** 同一数据根下所有脚本（不限类型）的导入来源，用来认没有视图路径的旧记录。 */
-function sourcePathKeysOf(dataRoot: string): Array<{ uid: string; key: string }> {
-  const scriptConfig = readBackendDocument(dataRoot, 'scripts.yaml', 'ScriptConfig.json')
-  if (!isRecord(scriptConfig) || !Array.isArray(scriptConfig.order)) {
-    return []
-  }
-  return scriptConfig.order.flatMap(instance => {
-    const uid = isRecord(instance) && typeof instance.uid === 'string' ? instance.uid : ''
-    const config = uid
-      ? isRecord(scriptConfig.data)
-        ? scriptConfig.data[uid]
-        : undefined
-      : undefined
-    const key = isRecord(config) ? pathKey(stringField(config.Info, 'Path')) : ''
-    return key ? [{ uid, key }] : []
-  })
-}
-
-function claimRun(
-  run: HistoryRun,
-  script: MaaFWScript,
-  sourceKeys: Array<{ uid: string; key: string }>
-): SelectedRun['matchedBy'] | undefined {
-  const viewDirName = workerLogViewDirName(run)
-  if (viewDirName) {
-    return viewDirName === script.viewDirName ? 'projectPath' : undefined
-  }
-  if (run.workerLog) {
-    // 几个脚本的来源互相包含时，最长的那个才是这次运行的项目；一样长（同一个来源）都算
-    const head = pathKey(readHead(run.workerLog, WORKER_LOG_HEAD_BYTES))
-    const owners = sourceKeys.filter(({ key }) => head.includes(`${key}/`))
-    const longest = Math.max(0, ...owners.map(({ key }) => key.length))
-    if (owners.length > 0) {
-      return owners.some(({ uid, key }) => uid === script.uid && key.length === longest)
-        ? 'projectPath'
-        : undefined
-    }
-  }
-
-  // worker 未产生可识别路径时只按保存时的名称快照认领，不推断脚本执行结果。
-  return run.record.script_name === script.name && script.userNames.includes(run.user)
-    ? 'userName'
-    : undefined
-}
-
 /** 最近 RECENT_RUN_COUNT 次运行，外加最近 RECENT_FAILED_RUN_COUNT 次失败，新的在前。 */
-function selectRuns(
-  runs: HistoryRun[],
-  script: MaaFWScript,
-  sourceKeys: Array<{ uid: string; key: string }>
-): SelectedRun[] {
+function selectRuns(runs: HistoryRun[], viewDirName: string): SelectedRun[] {
   const selected: SelectedRun[] = []
   let claimedCount = 0
   let failedCount = 0
@@ -359,16 +317,15 @@ function selectRuns(
       break
     }
 
-    const result = run.record.message
-    const matchedBy = claimRun(run, script, sourceKeys)
-    if (!matchedBy) {
+    if (workerLogViewDirName(run) !== viewDirName) {
       continue
     }
 
+    const result = run.record.message
     const success = run.record.status === 'success'
     const failed = run.record.status === 'error'
     if (claimedCount < RECENT_RUN_COUNT || (failed && failedCount < RECENT_FAILED_RUN_COUNT)) {
-      selected.push({ run, result, success, matchedBy })
+      selected.push({ run, result, success })
     }
     claimedCount += 1
     if (failed) {
@@ -377,6 +334,13 @@ function selectRuns(
   }
 
   return selected
+}
+
+function safeFileName(value: string): string {
+  return value
+    .replace(/[\\/:*?"<>|\s]+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '')
+    .slice(0, 40)
 }
 
 function projectDeclaresPasswordInput(viewDir: string): boolean {
@@ -568,6 +532,51 @@ async function addRunHeavyFiles(
   }
 }
 
+/** 选中运行的文本日志；frameworkLogsShareable 为假的不收 .worker.log / .project.log。 */
+function addRunTextFiles(
+  state: CollectorState,
+  scriptRoot: string,
+  selectedRuns: SelectedRun[],
+  frameworkLogsShareable: Map<SelectedRun, boolean>
+): void {
+  for (const selected of selectedRuns) {
+    const { run } = selected
+    const shareable = frameworkLogsShareable.get(selected)
+    addReportHistoryJson(
+      state,
+      run.record,
+      `${scriptRoot}/history/${run.date}/${run.stamp}/record.json`
+    )
+    if (!run.log) {
+      const archivePath = `${scriptRoot}/history/${run.date}/${run.stamp}/main.log`
+      addReportHistoryLog(state, run.dataRoot, run.record, archivePath)
+    }
+    const workerLog = shareable ? run.workerLog : undefined
+    // .project.log 写的时候已按全部用户的密码打码，这里仍与 .worker.log 同一条件从严
+    const projectLog = shareable ? run.projectLog : undefined
+    for (const filePath of [run.log, workerLog, projectLog]) {
+      if (filePath) {
+        addDiagnosticFile(state, filePath, historyArchivePath(scriptRoot, run, filePath))
+      }
+    }
+  }
+}
+
+function manifestRunsOf(
+  selectedRuns: SelectedRun[],
+  frameworkLogsShareable: Map<SelectedRun, boolean>
+): Record<string, unknown>[] {
+  return selectedRuns.map(selected => ({
+    history: `${selected.run.date}/${selected.run.stamp}`,
+    result: selected.result ?? null,
+    success: selected.success,
+    matchedBy: 'projectPath',
+    frameworkLogs: frameworkLogsShareable.get(selected)
+      ? '已收集'
+      : '未收集：更早版本写的副本，可能有密码原文',
+  }))
+}
+
 /**
  * 收集顺序就是问题包总大小受限时的取舍顺序（先收的先占额度，后面的被截断或跳过）：
  * 1. 各脚本的配置、项目版本与 interface、选中运行的文本日志（.json / .log / .worker.log）
@@ -592,7 +601,6 @@ async function createIssueReport(
   }
   const dataRoots = resolveDataRoots(appRoot)
   const runsByDataRoot = new Map<string, HistoryRun[]>()
-  const sourceKeysByDataRoot = new Map<string, Array<{ uid: string; key: string }>>()
   const manifestScripts: Record<string, unknown>[] = []
   const deferred: Array<{
     scriptRoot: string
@@ -616,13 +624,8 @@ async function createIssueReport(
         script.dataRoot,
         scanHistoryRuns(script.dataRoot, state, `${scriptRoot}/history`)
       )
-      sourceKeysByDataRoot.set(script.dataRoot, sourcePathKeysOf(script.dataRoot))
     }
-    const selectedRuns = selectRuns(
-      runsByDataRoot.get(script.dataRoot) ?? [],
-      script,
-      sourceKeysByDataRoot.get(script.dataRoot) ?? []
-    )
+    const selectedRuns = selectRuns(runsByDataRoot.get(script.dataRoot) ?? [], script.viewDirName)
     // 项目有 password 输入框（或配置里已经有加密的密码值）时，日志里可能有密码原文，
     // 脚本配置里 input 选项的值也打码
     const protectSecrets =
@@ -665,27 +668,7 @@ async function createIssueReport(
       ])
     )
 
-    for (const selected of selectedRuns) {
-      const { run } = selected
-      const shareable = frameworkLogsShareable.get(selected)
-      addReportHistoryJson(
-        state,
-        run.record,
-        `${scriptRoot}/history/${run.date}/${run.stamp}/record.json`
-      )
-      if (!run.log) {
-        const archivePath = `${scriptRoot}/history/${run.date}/${run.stamp}/main.log`
-        addReportHistoryLog(state, run.dataRoot, run.record, archivePath)
-      }
-      const workerLog = shareable ? run.workerLog : undefined
-      // .project.log 写的时候已按全部用户的密码打码，这里仍与 .worker.log 同一条件从严
-      const projectLog = shareable ? run.projectLog : undefined
-      for (const filePath of [run.log, workerLog, projectLog]) {
-        if (filePath) {
-          addDiagnosticFile(state, filePath, historyArchivePath(scriptRoot, run, filePath))
-        }
-      }
-    }
+    addRunTextFiles(state, scriptRoot, selectedRuns, frameworkLogsShareable)
 
     const focusRun =
       selectedRuns.find(selected => selected.run.record.status === 'error') ?? selectedRuns[0]
@@ -718,15 +701,7 @@ async function createIssueReport(
       projectDebug: protectSecrets
         ? '未收集：项目带密码输入框，框架与 agent 自己写的日志里可能有密码原文'
         : '已收集（顶层 maafw*.log 即 history 里各次的 .maafw.log，不重复收）',
-      runs: selectedRuns.map(selected => ({
-        history: `${selected.run.date}/${selected.run.stamp}`,
-        result: selected.result ?? null,
-        success: selected.success,
-        matchedBy: selected.matchedBy,
-        frameworkLogs: frameworkLogsShareable.get(selected)
-          ? '已收集'
-          : '未收集：更早版本写的副本，可能有密码原文',
-      })),
+      runs: manifestRunsOf(selectedRuns, frameworkLogsShareable),
     })
   }
 
@@ -770,39 +745,28 @@ async function createIssueReport(
   }
 }
 
-/** 单个 MFW 脚本（含各特调）的问题包。 */
-export async function createMaaFWIssueReport(
+/** 一般框架按项目归档，特调按专项归档，范围取决于已安装包的声明。 */
+export function resolveFrameworkIssueReport(
   appRoot: string,
-  zipPath: string,
-  scriptId: string
-): Promise<IssueReportResult> {
-  const script = findMaaFWScript(appRoot, scriptId)
-  if (!script) {
-    return { success: false, error: '没有找到这个 MFW 脚本，可能已被删除' }
+  scriptId: string,
+  rule: { configType: string; displayName: string; scope: 'project' | 'specialty' },
+  frameworkTypes: ReadonlySet<string>
+): { fileNamePrefix: string; save: (zipPath: string) => Promise<IssueReportResult> } | undefined {
+  const scripts = discoverMaaFWScripts(resolveDataRoots(appRoot), (_uid, type) =>
+    rule.scope === 'project' ? frameworkTypes.has(type) : type === rule.configType
+  )
+  if (!scripts.some(script => script.uid === scriptId)) return undefined
+  const group =
+    rule.scope === 'project'
+      ? Array.from(groupScriptsByProject(scripts).values()).find(group =>
+          group.scripts.some(script => script.uid === scriptId)
+        )
+      : undefined
+  const label = safeFileName(group?.label ?? '')
+  const prefix = safeFileName(rule.displayName) || 'issue-report'
+  return {
+    fileNamePrefix: label ? `${prefix}-${label}-logs` : `${prefix}-logs`,
+    save: zipPath =>
+      createIssueReport(appRoot, zipPath, group?.scripts ?? scripts, rule.displayName),
   }
-  return createIssueReport(appRoot, zipPath, [script], 'MFW')
-}
-
-/** 全部 M9A 脚本的问题包。 */
-export async function createM9AIssueReport(
-  appRoot: string,
-  zipPath: string
-): Promise<IssueReportResult> {
-  const scripts = discoverMaaFWScripts(
-    resolveDataRoots(appRoot),
-    (_uid, type) => type === M9A_CONFIG_TYPE
-  )
-  return createIssueReport(appRoot, zipPath, scripts, 'M9A')
-}
-
-/** 全部 MSS 脚本的问题包。 */
-export async function createMSSIssueReport(
-  appRoot: string,
-  zipPath: string
-): Promise<IssueReportResult> {
-  const scripts = discoverMaaFWScripts(
-    resolveDataRoots(appRoot),
-    (_uid, type) => type === MSS_CONFIG_TYPE
-  )
-  return createIssueReport(appRoot, zipPath, scripts, 'MSS')
 }

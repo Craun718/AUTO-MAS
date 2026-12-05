@@ -164,6 +164,8 @@ export type RuntimeKnownCapability =
   | 'log.stream'
   | 'stdin.shutdown'
   | 'stdin.status'
+  | 'stdin.activate'
+  | 'startup.resources.v1'
 
 export type RuntimeCapability = OpenUnion<RuntimeKnownCapability>
 
@@ -173,6 +175,8 @@ export const RUNTIME_CAPABILITIES: readonly RuntimeKnownCapability[] = [
   'log.stream',
   'stdin.shutdown',
   'stdin.status',
+  'stdin.activate',
+  'startup.resources.v1',
 ]
 
 /** 稳定的处置动作标识（errors.go: Remediation）。 */
@@ -878,7 +882,7 @@ export interface RuntimeWarningSummary {
 // ==================== 标准输入控制命令 ====================
 
 /** stdin 控制命令类型。`shutdown` 与 `status` 只对 `backend supervise` 有意义。 */
-export type RuntimeControlKind = 'cancel' | 'shutdown' | 'status'
+export type RuntimeControlKind = 'cancel' | 'shutdown' | 'status' | 'activate'
 
 /**
  * 一条 stdin 控制命令。
@@ -936,6 +940,10 @@ export function isRuntimeResultEvent(event: RuntimeEvent): event is RuntimeResul
 // ==================== 调用侧错误 ====================
 
 export interface RuntimeClientErrorDetails {
+  /** 不含参数的命令类型，用于调用方区分可恢复的只读检查。 */
+  command?: string
+  /** 只有收到实际 close 才为 true；Promise 失败或发送 kill 不代表已退出。 */
+  processExited?: boolean
   /** Runtime 进程退出码，未退出时为 undefined。 */
   exitCode?: number | null
   /** 结束进程的信号。 */

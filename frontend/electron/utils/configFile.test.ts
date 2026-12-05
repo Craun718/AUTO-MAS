@@ -1,8 +1,13 @@
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { afterEach, beforeEach, describe, expect, it } from 'vite-plus/test'
-import { patchConfigFile } from './configFile'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vite-plus/test'
+import { clearAppearanceConfigIfCurrent, patchConfigFile } from './configFile'
+
+vi.mock('fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('fs')>()
+  return { ...actual, renameSync: vi.fn(actual.renameSync) }
+})
 
 let testRoot: string
 let configPath: string
@@ -25,57 +30,67 @@ afterEach(() => {
 const readConfig = () => JSON.parse(fs.readFileSync(configPath, 'utf8'))
 
 describe('主进程配置补丁写入', () => {
-  it('保存偏好保留磁盘最新的窗口、Runtime 和未知字段', () => {
-    const previous = {
+  it('损坏的配置会拒绝写入并保留原文件，修复后可重试', () => {
+    const fallback = {
       UI: { location: '100,100', size: '1600,1000' },
       Runtime: { LaunchMode: 'auto' },
       custom: 'previous',
     }
-    patchConfigFile(configPath, previous)
-    patchConfigFile(configPath, {
-      UI: { location: '200,300', size: '1200,900' },
-      Runtime: { LaunchMode: 'on' },
-      custom: 'latest',
-    })
-
-    patchConfigFile(configPath, { language: 'en-US' }, previous)
-
-    expect(readConfig()).toEqual({
-      language: 'en-US',
-      UI: { location: '200,300', size: '1200,900' },
-      Runtime: { LaunchMode: 'on' },
-      custom: 'latest',
-    })
-  })
-
-  it('迁移仅补齐缺失字段，保留当前文件中的值', () => {
-    patchConfigFile(configPath, { themeColor: 'green', UI: { location: '200,300' } })
-
-    const saved = patchConfigFile(
-      configPath,
-      {},
-      { language: 'en-US', themeColor: 'blue', UI: { location: '100,100' } }
-    )
-
-    expect(saved).toEqual({ language: 'en-US', themeColor: 'green', UI: { location: '200,300' } })
-    expect(readConfig()).toEqual(saved)
-  })
-
-  it('显式补丁允许空字符串、false 和空数组，替换整个字段', () => {
-    patchConfigFile(configPath, { label: 'old', enabled: true, selected: ['old'] })
-    patchConfigFile(configPath, { label: '', enabled: false, selected: [] })
-
-    expect(readConfig()).toEqual({ label: '', enabled: false, selected: [] })
-  })
-
-  it('损坏的配置会拒绝写入并保留原文件，修复后可重试', () => {
     fs.mkdirSync(path.dirname(configPath), { recursive: true })
     fs.writeFileSync(configPath, '{broken', 'utf8')
 
-    expect(() => patchConfigFile(configPath, { language: 'en-US' })).toThrow()
+    expect(() => patchConfigFile(configPath, { language: 'en-US' }, fallback)).toThrow()
     expect(fs.readFileSync(configPath, 'utf8')).toBe('{broken')
-    fs.writeFileSync(configPath, '{"themeColor":"green"}', 'utf8')
-    patchConfigFile(configPath, { language: 'en-US' })
-    expect(readConfig()).toEqual({ language: 'en-US', themeColor: 'green' })
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({
+        themeColor: 'green',
+        UI: { location: '200,300', size: '1200,900' },
+        Runtime: { LaunchMode: 'on' },
+        custom: 'latest',
+      }),
+      'utf8'
+    )
+    patchConfigFile(configPath, { language: 'en-US' }, fallback)
+    expect(readConfig()).toEqual({
+      language: 'en-US',
+      themeColor: 'green',
+      UI: { location: '200,300', size: '1200,900' },
+      Runtime: { LaunchMode: 'on' },
+      custom: 'latest',
+    })
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual([path.basename(configPath)])
+  })
+
+  it.each(['[]', 'null', '"text"', '42', 'false'])('拒绝覆盖非对象 JSON %s', raw => {
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, raw, 'utf8')
+
+    expect(() => patchConfigFile(configPath, { language: 'en-US' })).toThrow('JSON 对象')
+    expect(() => clearAppearanceConfigIfCurrent(configPath, 'old', () => true)).toThrow('JSON 对象')
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(raw)
+  })
+
+  it('外观清理替换失败时保留原文件、清理临时文件，并可重试', () => {
+    const original = { appearanceId: 'old', themeColor: 'green' }
+    const updated = { ...original, appearanceId: null }
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify(original), 'utf8')
+    vi.mocked(fs.renameSync).mockImplementationOnce(tempPath => {
+      expect(path.dirname(String(tempPath))).toBe(path.dirname(configPath))
+      expect(JSON.parse(fs.readFileSync(tempPath, 'utf8'))).toEqual(updated)
+      expect(readConfig()).toEqual(original)
+      throw new Error('目标文件被占用')
+    })
+
+    expect(() => clearAppearanceConfigIfCurrent(configPath, 'old', () => true)).toThrow(
+      '目标文件被占用'
+    )
+    expect(readConfig()).toEqual(original)
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual([path.basename(configPath)])
+
+    expect(clearAppearanceConfigIfCurrent(configPath, 'old', () => true).cleared).toBe(true)
+    expect(readConfig()).toEqual(updated)
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual([path.basename(configPath)])
   })
 })

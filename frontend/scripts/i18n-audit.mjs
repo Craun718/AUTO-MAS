@@ -16,6 +16,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parse as parseSfc } from 'vue/compiler-sfc'
+import { parse as parseToml } from 'smol-toml'
 
 const FRONTEND = dirname(dirname(fileURLToPath(import.meta.url)))
 const SRC_DIR = join(FRONTEND, 'src')
@@ -23,6 +24,92 @@ const BOOTSTRAP_DIR = join(SRC_DIR, 'i18n', 'bootstrap')
 const RUNTIME_DIR = join(FRONTEND, '..', 'res', 'i18n')
 const RUNTIME_FILES = { 'zh-CN': 'zh_CN', 'en-US': 'en', 'ja-JP': 'ja' }
 const BACKEND_DIR = join(FRONTEND, '..', 'app')
+const PLUGINS_DIR = join(FRONTEND, '..', 'plugins')
+const PLUGIN_DIRS = readdirSync(PLUGINS_DIR, { withFileTypes: true })
+  .filter(entry => entry.isDirectory() && existsSync(join(PLUGINS_DIR, entry.name, 'src')))
+  .map(entry => join(PLUGINS_DIR, entry.name))
+const PLUGIN_CATALOGS = PLUGIN_DIRS.flatMap(directory => {
+  const manifest = join(directory, 'pyproject.toml')
+  const id = existsSync(manifest)
+    ? parseToml(readFileSync(manifest, 'utf8'))
+        .project?.keywords?.find(keyword => keyword.startsWith('auto-mas-id:'))
+        ?.slice('auto-mas-id:'.length)
+    : undefined
+  return readdirSync(join(directory, 'src'), { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && existsSync(join(directory, 'src', entry.name, 'i18n')))
+    .map(entry => ({
+      directory: join(directory, 'src', entry.name, 'i18n'),
+      prefix: `plugins.${id ?? entry.name}`,
+    }))
+})
+// 主仓集成审计读取锁定发行包，准备入口与后端回归一致。
+const TEST_PLUGINS_DIR = join(FRONTEND, '..', '.test-plugins')
+if (!existsSync(join(TEST_PLUGINS_DIR, 'maa_adapter', 'i18n'))) {
+  throw new Error('请先运行 uv run --no-sync python scripts/prepare_test_plugins.py')
+}
+const testPluginDirectories = readdirSync(TEST_PLUGINS_DIR, { withFileTypes: true }).filter(entry =>
+  entry.isDirectory()
+)
+const TEST_PLUGIN_SOURCES = testPluginDirectories
+  .filter(entry => existsSync(join(TEST_PLUGINS_DIR, entry.name, 'i18n')))
+  .map(entry => join(TEST_PLUGINS_DIR, entry.name))
+// 安装后的导入名不一定等于插件 ID（例如 auto_mas_oknte_adapter → oknte_adapter）。
+// 按 wheel 的 RECORD 找词表所属模块，使用发行元数据声明的 ID 做命名空间校验。
+const testPluginIds = new Map()
+for (const { name } of testPluginDirectories.filter(entry => entry.name.endsWith('.dist-info'))) {
+  const dist = join(TEST_PLUGINS_DIR, name)
+  const metadata = readFileSync(join(dist, 'METADATA'), 'utf8').split(/\r?\n\r?\n/, 1)[0]
+  const keywords = metadata.replace(/\r?\n[ \t]+/g, ' ').match(/^Keywords:\s*([^\r\n]+)/im)?.[1]
+  const id = keywords
+    ?.split(/[\s,]+/)
+    .find(keyword => keyword.startsWith('auto-mas-id:'))
+    ?.slice('auto-mas-id:'.length)
+  if (!id) continue
+  const record = readFileSync(join(dist, 'RECORD'), 'utf8')
+  for (const [, module] of record.matchAll(/^(\w+)\/i18n\//gm)) {
+    const existing = testPluginIds.get(module)
+    if (existing && existing !== id) throw new Error(`Conflicting plugin IDs for ${module}`)
+    testPluginIds.set(module, id)
+  }
+}
+for (const directory of TEST_PLUGIN_SOURCES) {
+  const name = directory.split(/[\\/]/).at(-1)
+  PLUGIN_CATALOGS.push({
+    directory: join(directory, 'i18n'),
+    prefix: `plugins.${testPluginIds.get(name) ?? name}`,
+  })
+}
+// 审计叠加层只进审计、不进运行时。加载顺序：宿主 core → 主仓 plugins → 锁定 wheel → tests/plugin-i18n，同键以后者为准。
+const OVERLAY_DIR = join(FRONTEND, '..', 'tests', 'plugin-i18n')
+const overlayManifestFile = join(OVERLAY_DIR, 'manifest.json')
+if (!existsSync(overlayManifestFile)) {
+  throw new Error('缺少 tests/plugin-i18n/manifest.json')
+}
+const overlayManifest = JSON.parse(readFileSync(overlayManifestFile, 'utf8'))
+if (!Array.isArray(overlayManifest)) {
+  throw new Error('tests/plugin-i18n/manifest.json 必须是条目数组')
+}
+for (const entry of overlayManifest) {
+  const id = entry?.id
+  if (typeof id !== 'string' || !id) {
+    throw new Error('tests/plugin-i18n/manifest.json 存在缺少 id 的条目')
+  }
+  if (id.includes('/') || id.includes('\\') || id.includes('..')) {
+    throw new Error(`tests/plugin-i18n 目录与 id 对不上：${id}`)
+  }
+  const directory = join(OVERLAY_DIR, id)
+  if (!existsSync(directory)) {
+    throw new Error(`tests/plugin-i18n manifest 条目 ${id} 缺少目录`)
+  }
+  if (directory.split(/[\\/]/).at(-1) !== id) {
+    throw new Error(`tests/plugin-i18n 目录与 id 对不上：${id}`)
+  }
+  PLUGIN_CATALOGS.push({
+    directory,
+    prefix: `plugins.${id}`,
+  })
+}
+
 const SOURCE_LOCALE = 'zh-CN'
 const TARGET_LOCALES = ['en-US', 'ja-JP']
 
@@ -51,18 +138,31 @@ const TEXT_ATTRIBUTES = new Set([
 const DEV_ONLY = /(^|\/)(devtools|OCRdev|TestRouter|UpdateDownloadDev|OverlayMaskDev)(\/|\.|$)/i
 
 // 按规则豁免的硬编码中文：游戏内容名称没有官方外文译名，翻错比不翻更糟
-const HARDCODED_ALLOWLIST = [
-  {
-    file: 'src/views/SRCUserEdit/StageConfigSection.vue',
-    reason: '遗器/饰品/关卡选项，名称沿用游戏简中原名',
-  },
-]
+const HARDCODED_ALLOWLIST = []
 
 // 独立迁移要求逐键保留 dev 原译文；此旧活动序号文案暂未消费，留待单独清理评估。
 // 保留项单独展示，不将它伪装成已有源码引用，也不放宽其他死词条的检查。
 const RETAINED_UNUSED_KEYS = new Map([
   ['core.eventDepotPreview.legacyIndex', '无损迁移保留的旧活动优先序号译文'],
 ])
+
+// desktopSessionHandlers.ts 的原生关闭对话框通过 JSON 属性读取这些键。
+const ELECTRON_MESSAGE_KEYS = [
+  'bootstrap.desktopSession.closeTitle',
+  'bootstrap.desktopSession.closeQuestion',
+  'bootstrap.desktopSession.closeAdoptedQuestion',
+  'bootstrap.desktopSession.closeLogoff',
+  'bootstrap.desktopSession.closeActiveTasksHint',
+  'bootstrap.desktopSession.closeUnmanagedProgramsHint',
+  'bootstrap.desktopSession.closeUnverifiedPrograms',
+  'bootstrap.desktopSession.quitWithDesktopTitle',
+  'bootstrap.desktopSession.quitWithDesktopQuestion',
+  'bootstrap.desktopSession.quitWithDesktopContinue',
+  'bootstrap.desktopSession.disconnectOnly',
+  'bootstrap.desktopSession.cancel',
+  'bootstrap.desktopSession.closeFailedTitle',
+  'bootstrap.desktopSession.closeFailed',
+]
 
 // 汉字、假名、谚文；不含全角标点，避免“、。”“「」”单独成条
 const CJK = /[\u3005\u3007\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
@@ -75,18 +175,34 @@ const numberArg = (name, fallback) => {
 }
 
 const loadLocale = async locale => {
+  const desktopSession = JSON.parse(
+    readFileSync(join(SRC_DIR, '../electron/services/desktopSessionMessages.json'), 'utf8')
+  )[locale]
   const messages = {
-    bootstrap: JSON.parse(readFileSync(join(BOOTSTRAP_DIR, locale + '.json'), 'utf8')),
+    bootstrap: {
+      ...JSON.parse(readFileSync(join(BOOTSTRAP_DIR, locale + '.json'), 'utf8')),
+      desktopSession,
+    },
     core: {},
   }
-  const flat = JSON.parse(readFileSync(join(RUNTIME_DIR, RUNTIME_FILES[locale] + '.json'), 'utf8'))
-  for (const [key, value] of Object.entries(flat)) {
-    const parts = key.split('.')
-    if (parts.shift() !== 'core' || typeof value !== 'string')
-      throw new Error(`Invalid resource: ${key}`)
-    let node = messages.core
-    for (const part of parts.slice(0, -1)) node = node[part] ??= {}
-    node[parts.at(-1)] = value
+  for (const { directory, prefix } of [
+    { directory: RUNTIME_DIR, prefix: 'core' },
+    ...PLUGIN_CATALOGS,
+  ]) {
+    const pluginFile = join(directory, locale + '.json')
+    const file =
+      prefix !== 'core' && existsSync(pluginFile)
+        ? pluginFile
+        : join(directory, RUNTIME_FILES[locale] + '.json')
+    const flat = JSON.parse(readFileSync(file, 'utf8'))
+    for (const [key, value] of Object.entries(flat)) {
+      const parts = key.split('.')
+      if (!key.startsWith(prefix + '.') || typeof value !== 'string')
+        throw new Error(`Invalid resource: ${key}`)
+      let node = messages
+      for (const part of parts.slice(0, -1)) node = node[part] ??= {}
+      node[parts.at(-1)] = value
+    }
   }
   return messages
 }
@@ -124,6 +240,15 @@ const walkBackendFiles = dir =>
       })
     : []
 
+const walkPanelFiles = dir =>
+  existsSync(dir)
+    ? readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) return walkPanelFiles(full)
+        return /\.(html|js)$/.test(entry.name) ? [full] : []
+      })
+    : []
+
 // key 可能被拼出来：`home.module.${key}`、'misc.' + x、`${prefix}Empty`
 // 这类动态片段整段跳过，宁可不判死也不误删
 const collectFragments = (source, prefixes, suffixes) => {
@@ -150,10 +275,25 @@ const audit = async () => {
   const sourceKeys = new Set(locales[SOURCE_LOCALE].keys())
 
   // ---- 源码引用 ----
-  const files = walkSourceFiles(SRC_DIR)
-  const referenceFiles = [...files, ...walkBackendFiles(BACKEND_DIR)]
-  const literalKeys = new Set()
-  const calledKeys = new Set()
+  const files = [
+    ...walkSourceFiles(SRC_DIR),
+    ...PLUGIN_DIRS.flatMap(directory =>
+      existsSync(join(directory, 'frontend')) ? walkSourceFiles(join(directory, 'frontend')) : []
+    ),
+  ]
+  const referenceFiles = [
+    ...files,
+    ...walkBackendFiles(BACKEND_DIR),
+    ...PLUGIN_DIRS.flatMap(directory => walkBackendFiles(join(directory, 'src'))),
+    ...TEST_PLUGIN_SOURCES.flatMap(directory => walkBackendFiles(directory)),
+    ...PLUGIN_CATALOGS.flatMap(({ directory }) => walkPanelFiles(join(directory, '..', 'ui'))),
+  ]
+  const literalKeys = new Set(ELECTRON_MESSAGE_KEYS)
+  // 发行元数据按固定字段动态读取，不要求每个插件伪造 t() 调用。
+  for (const { prefix } of PLUGIN_CATALOGS)
+    for (const field of ['display_name', 'description', 'tags'])
+      literalKeys.add(`${prefix}.${field}`)
+  const calledKeys = new Set(ELECTRON_MESSAGE_KEYS)
   const prefixes = new Set()
   const suffixes = new Set()
   let opaqueCalls = 0
@@ -222,7 +362,7 @@ const audit = async () => {
     const parsed = parseSfc(source, { filename: file })
     const root = parsed.descriptor.template && parsed.descriptor.template.ast
     if (!root) continue
-    const shown = 'src/' + relative(SRC_DIR, file).split('\\').join('/')
+    const shown = relative(FRONTEND, file).split('\\').join('/')
     const exempt = HARDCODED_ALLOWLIST.find(entry => entry.file === shown)
     const report = (node, text, kind) => {
       hardcoded.push({

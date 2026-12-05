@@ -1,22 +1,17 @@
+import { ASSET_CATEGORY_LIMITS } from './assetPackageService'
+import {
+  importAppearancePackage,
+  inspectAppearancePackage,
+  importMascotPackage,
+  inspectMascotPackage,
+} from './assetPackageProcess'
 import * as crypto from 'crypto'
 import * as fs from 'fs'
 import * as path from 'path'
-import {
-  APPEARANCE_LIMITS,
-  AppearanceError,
-  getAppearance,
-  getAppearanceRoot,
-  importAppearancePackage,
-  inspectAppearancePackage,
-} from './appearanceService'
+import { AppearanceError, getAppearance, getAppearanceRoot } from './appearanceService'
 
 import type { AppearanceCategory, MascotSummary } from '../../src/types/mascotPack'
-import {
-  getMascot,
-  getMascotRoot,
-  importMascotPackage,
-  inspectMascotPackage,
-} from './mascotPackageService'
+import { getMascot, getMascotRoot } from './mascotPackageService'
 
 // 与 src/types/appearance.ts 的 OnlineAppearance* 同形；主进程不能 import src/，在此自行声明。
 type AppearanceMode = 'light' | 'dark'
@@ -28,8 +23,8 @@ type OnlineAppearanceErrorCode =
   | 'CHECKSUM_MISMATCH'
   | 'EXPIRED'
   | 'UNSUPPORTED'
-type AppearanceImportResult = ReturnType<typeof importAppearancePackage>
-type AppearanceManifest = ReturnType<typeof inspectAppearancePackage>['manifest']
+type AppearanceImportResult = Awaited<ReturnType<typeof importAppearancePackage>>
+type AppearanceManifest = Awaited<ReturnType<typeof inspectAppearancePackage>>['manifest']
 
 export interface OnlineAppearanceInstalled {
   appearanceId: string
@@ -47,6 +42,10 @@ export interface OnlineAppearanceItem {
   installed: OnlineAppearanceInstalled | null
   /** 发布版本有没有封面；分享站没给这个字段时为 false。 */
   hasCover: boolean
+  /** 分享站累计下载次数。 */
+  downloadCount?: number
+  /** 分享站标签名称列表。 */
+  tags?: string[]
 }
 
 export interface OnlineAppearanceVersion {
@@ -87,6 +86,29 @@ export interface OnlineAppearancePreview {
   mode?: AppearanceMode
   tokens?: AppearanceManifest['tokens']
   previewUrl?: string
+  tryOnAppearance?: Awaited<ReturnType<typeof inspectAppearancePackage>>['tryOnAppearance']
+  hasBundledMascot?: boolean
+  precheck?: {
+    hasCustomMenuIcons: boolean
+    hasDefaultMenuIcon: boolean
+    menuIconCount: number
+    hasBackground: boolean
+    hasCursors: boolean
+    hasMascot: boolean
+    previewDimensions?: { width: number; height: number }
+  }
+}
+
+export type OnlineAppearancePreparePhase = 'metadata' | 'downloading' | 'verifying'
+
+export interface OnlineAppearancePrepareProgress {
+  categoryKey: AppearanceCategory
+  fileKey: string
+  versionNo: number
+  phase: OnlineAppearancePreparePhase
+  loadedBytes: number
+  totalBytes: number
+  percent: number
 }
 
 export interface OnlineAppearancePrepareResult {
@@ -98,7 +120,7 @@ export interface OnlineAppearancePrepareResult {
   sha256?: string
   appearance?: OnlineAppearancePreview
   existing?: { id: string; name: string } | null
-  code?: OnlineAppearanceErrorCode | 'INVALID_PACKAGE'
+  code?: OnlineAppearanceErrorCode | AppearanceImportResult['code']
   error?: string
 }
 
@@ -408,8 +430,12 @@ interface CacheEntry {
 export interface OnlineAppearanceService {
   list(query: OnlineAppearanceQuery): Promise<OnlineAppearanceListResult>
   detail(fileKey: unknown): Promise<OnlineAppearanceDetailResult>
-  prepare(fileKey: unknown, versionNo: unknown): Promise<OnlineAppearancePrepareResult>
-  install(token: unknown, replace: boolean): OnlineAppearanceInstallResult
+  prepare(
+    fileKey: unknown,
+    versionNo: unknown,
+    onProgress?: (progress: OnlineAppearancePrepareProgress) => void
+  ): Promise<OnlineAppearancePrepareResult>
+  install(token: unknown, replace: boolean): Promise<OnlineAppearanceInstallResult>
   discard(token: unknown): { success: boolean }
   /** 取封面；versionNo 省略时取发布版本的封面。成功结果按 fileKey + 版本号缓存在内存里。 */
   cover(fileKey: unknown, versionNo?: unknown): Promise<OnlineAppearanceCoverResult>
@@ -619,6 +645,24 @@ export function createOnlineAppearanceService(
   ): OnlineAppearanceItem | null => {
     if (!isPlainObject(raw) || !isValidOnlineFileKey(raw.file_key)) return null
     const fileKey = raw.file_key
+    const rawDownloadCount = raw.download_count
+    const downloadCount =
+      typeof rawDownloadCount === 'number' &&
+      Number.isSafeInteger(rawDownloadCount) &&
+      rawDownloadCount >= 0
+        ? rawDownloadCount
+        : undefined
+    const tags = Array.isArray(raw.tags)
+      ? raw.tags
+          .map(tag =>
+            isPlainObject(tag)
+              ? clipText(tag.tag_name ?? tag.tag_key, 32).trim()
+              : typeof tag === 'string'
+                ? clipText(tag, 32).trim()
+                : ''
+          )
+          .filter(Boolean)
+      : undefined
     return {
       fileKey,
       displayName: clipText(raw.display_name, 120) || fileKey,
@@ -632,6 +676,8 @@ export function createOnlineAppearanceService(
       hasCover:
         raw.has_cover === true ||
         (isPlainObject(raw.published_version) && raw.published_version.has_cover === true),
+      ...(downloadCount !== undefined ? { downloadCount } : {}),
+      ...(tags && tags.length > 0 ? { tags } : {}),
     }
   }
 
@@ -713,9 +759,10 @@ export function createOnlineAppearanceService(
     fileKey: string,
     versionNo: number,
     expectedBytes: number,
-    partPath: string
+    partPath: string,
+    onProgress?: (loadedBytes: number, totalBytes: number) => void
   ): Promise<{ bytes: number; sha256: string }> => {
-    const limit = APPEARANCE_LIMITS.archiveBytes
+    const limit = ASSET_CATEGORY_LIMITS[kind].archiveBytes
     const controller = new AbortController()
     let timedOut = false
     let timer: NodeJS.Timeout | undefined
@@ -739,7 +786,10 @@ export function createOnlineAppearanceService(
       if (response.status !== 200) throw statusError(response.status, '分享站上找不到这个版本')
       const declared = response.headers.get('content-length')
       if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared) > limit) {
-        throw new OnlineAppearanceError('TOO_LARGE', '外观包超过 16 MiB 上限')
+        throw new OnlineAppearanceError(
+          'TOO_LARGE',
+          `资源包超过 ${ASSET_CATEGORY_LIMITS[kind].archiveBytes / 1024 / 1024} MiB 上限`
+        )
       }
       if (!response.body) throw new OnlineAppearanceError('BAD_RESPONSE', '分享站返回了空响应')
       reader = response.body.getReader()
@@ -747,6 +797,8 @@ export function createOnlineAppearanceService(
       handle = await fs.promises.open(partPath, 'wx')
       const hash = crypto.createHash('sha256')
       let bytes = 0
+      let lastReportAt = 0
+      onProgress?.(0, expectedBytes)
       for (;;) {
         let chunk: { done: boolean; value?: Uint8Array }
         try {
@@ -758,7 +810,11 @@ export function createOnlineAppearanceService(
         arm()
         if (!chunk.value || chunk.value.byteLength === 0) continue
         bytes += chunk.value.byteLength
-        if (bytes > limit) throw new OnlineAppearanceError('TOO_LARGE', '外观包超过 16 MiB 上限')
+        if (bytes > limit)
+          throw new OnlineAppearanceError(
+            'TOO_LARGE',
+            `资源包超过 ${ASSET_CATEGORY_LIMITS[kind].archiveBytes / 1024 / 1024} MiB 上限`
+          )
         if (bytes > expectedBytes) {
           throw new OnlineAppearanceError(
             'CHECKSUM_MISMATCH',
@@ -767,6 +823,11 @@ export function createOnlineAppearanceService(
         }
         hash.update(chunk.value)
         await handle.write(chunk.value)
+        const currentAt = now()
+        if (bytes >= expectedBytes || currentAt - lastReportAt >= 80) {
+          lastReportAt = currentAt
+          onProgress?.(bytes, expectedBytes)
+        }
       }
       await handle.close()
       handle = undefined
@@ -853,20 +914,41 @@ export function createOnlineAppearanceService(
 
   const prepare = async (
     fileKey: unknown,
-    versionNo: unknown
+    versionNo: unknown,
+    onProgress?: (progress: OnlineAppearancePrepareProgress) => void
   ): Promise<OnlineAppearancePrepareResult> => {
     if (!isValidOnlineFileKey(fileKey)) return invalidArgument('外观包标识无效')
     const pinnedVersion = positiveInteger(versionNo)
     if (pinnedVersion === null) return invalidArgument('版本号无效')
     purgeExpired()
+    const reportProgress = (
+      phase: OnlineAppearancePreparePhase,
+      loadedBytes: number,
+      totalBytes: number,
+      percent: number
+    ): void => {
+      onProgress?.({
+        categoryKey: kind,
+        fileKey,
+        versionNo: pinnedVersion,
+        phase,
+        loadedBytes,
+        totalBytes,
+        percent,
+      })
+    }
     try {
+      reportProgress('metadata', 0, 0, 0)
       const versions = await fetchVersions(fileKey)
       const version = versions.find(item => item.versionNo === pinnedVersion)
       if (!version) {
         throw new OnlineAppearanceError('NOT_FOUND', '分享站上找不到这个版本')
       }
-      if (version.fileSize > APPEARANCE_LIMITS.archiveBytes) {
-        throw new OnlineAppearanceError('TOO_LARGE', '外观包超过 16 MiB 上限')
+      if (version.fileSize > ASSET_CATEGORY_LIMITS[kind].archiveBytes) {
+        throw new OnlineAppearanceError(
+          'TOO_LARGE',
+          `资源包超过 ${ASSET_CATEGORY_LIMITS[kind].archiveBytes / 1024 / 1024} MiB 上限`
+        )
       }
       const cacheDir = options.cacheDir()
       const token = crypto.randomUUID()
@@ -875,7 +957,17 @@ export function createOnlineAppearanceService(
       logger.info(
         `开始下载在线外观: ${fileKey} 版本 ${version.versionNo}，大小 ${version.fileSize} 字节`
       )
-      const downloaded = await download(fileKey, version.versionNo, version.fileSize, partPath)
+      const downloaded = await download(
+        fileKey,
+        version.versionNo,
+        version.fileSize,
+        partPath,
+        (loadedBytes, totalBytes) => {
+          const percent =
+            totalBytes > 0 ? Math.min(99, Math.round((loadedBytes / totalBytes) * 100)) : 0
+          reportProgress('downloading', loadedBytes, totalBytes, percent)
+        }
+      )
       if (downloaded.bytes !== version.fileSize || downloaded.sha256 !== version.sha256) {
         removeQuietly(partPath)
         logger.warn(
@@ -886,6 +978,7 @@ export function createOnlineAppearanceService(
       logger.info(
         `在线外观校验通过: ${fileKey} 版本 ${version.versionNo}，SHA-256 ${version.sha256}`
       )
+      reportProgress('verifying', version.fileSize, version.fileSize, 100)
       try {
         fs.renameSync(partPath, zipPath)
       } catch (error) {
@@ -893,14 +986,14 @@ export function createOnlineAppearanceService(
         throw error
       }
 
-      let inspected: ReturnType<typeof inspectPackage>
+      let inspected: Awaited<ReturnType<typeof inspectPackage>>
       try {
-        inspected = inspectPackage(zipPath)
+        inspected = await inspectPackage(zipPath)
       } catch (error) {
         removeQuietly(zipPath)
         if (error instanceof AppearanceError) {
           logger.warn(`在线外观包无效: ${fileKey} 版本 ${version.versionNo}，${error.message}`)
-          return { success: false, code: 'INVALID_PACKAGE', error: error.message }
+          return { success: false, code: error.code, error: error.message }
         }
         throw error
       }
@@ -917,6 +1010,21 @@ export function createOnlineAppearanceService(
       const { manifest, previewUrl } = inspected
       const existing = getInstalled(options.userDataPath(), manifest.id)
       const theme = 'tokens' in manifest ? manifest : null
+      const tryOnAppearance = 'tryOnAppearance' in inspected ? inspected.tryOnAppearance : undefined
+      const previewDimensions =
+        'previewDimensions' in inspected ? inspected.previewDimensions : undefined
+      const menuIconKeys = Object.keys(theme?.menuIcons ?? {})
+      const precheck = theme
+        ? {
+            hasCustomMenuIcons: menuIconKeys.length > 0,
+            hasDefaultMenuIcon: Boolean(theme.menuIcons?.default),
+            menuIconCount: menuIconKeys.length,
+            hasBackground: Boolean(theme.background),
+            hasCursors: Object.keys(theme.cursors ?? {}).length > 0,
+            hasMascot: Boolean(theme.mascot),
+            ...(previewDimensions ? { previewDimensions } : {}),
+          }
+        : undefined
       const tokens = theme
         ? (Object.fromEntries(
             Object.entries(theme.tokens).filter(([, value]) => value !== undefined)
@@ -935,6 +1043,9 @@ export function createOnlineAppearanceService(
           ...(manifest.description === undefined ? {} : { description: manifest.description }),
           ...(theme ? { mode: theme.mode, tokens } : {}),
           ...(previewUrl ? { previewUrl } : {}),
+          ...(tryOnAppearance ? { tryOnAppearance } : {}),
+          ...(theme ? { hasBundledMascot: Boolean(theme.mascot) } : {}),
+          ...(precheck ? { precheck } : {}),
         },
         existing: existing ? { id: existing.id, name: existing.name } : null,
       }
@@ -945,10 +1056,12 @@ export function createOnlineAppearanceService(
   }
 
   /**
-   * 安装已校验的临时包。全程同步执行，同一 token 的并发调用由事件循环串行化；
-   * `installing` 标记额外挡住将来改成异步后的重入。
+   * 安装已校验的临时包；后台处理期间保留缓存，拒绝同一 token 重入。
    */
-  const install = (token: unknown, replace: boolean): OnlineAppearanceInstallResult => {
+  const install = async (
+    token: unknown,
+    replace: boolean
+  ): Promise<OnlineAppearanceInstallResult> => {
     purgeExpired()
     const entry = typeof token === 'string' ? cache.get(token) : undefined
     if (typeof token !== 'string' || !entry) {
@@ -959,17 +1072,20 @@ export function createOnlineAppearanceService(
     }
     entry.installing = true
     try {
-      let data: Buffer
+      const hash = crypto.createHash('sha256')
+      let bytes = 0
       try {
-        data = fs.readFileSync(entry.path)
+        for await (const chunk of fs.createReadStream(entry.path)) {
+          bytes += chunk.length
+          if (bytes > entry.fileSize) break
+          hash.update(chunk)
+        }
       } catch {
         dropEntry(token)
         return { success: false, code: 'EXPIRED', error: '下载的外观包已过期，请重新下载' }
       }
-      const actual = crypto.createHash('sha256').update(data).digest('hex')
-      if (data.length !== entry.fileSize || actual !== entry.sha256) {
+      if (bytes !== entry.fileSize || hash.digest('hex') !== entry.sha256) {
         dropEntry(token)
-        logger.warn(`在线外观缓存文件被改动，已拒绝安装: ${entry.fileKey} 版本 ${entry.versionNo}`)
         return {
           success: false,
           code: 'CHECKSUM_MISMATCH',
@@ -980,8 +1096,8 @@ export function createOnlineAppearanceService(
       const userDataPath = options.userDataPath()
       const result =
         kind === 'mascot'
-          ? importMascotPackage(userDataPath, entry.path, replace)
-          : importAppearancePackage(userDataPath, entry.path, replace)
+          ? await importMascotPackage(userDataPath, entry.path, replace)
+          : await importAppearancePackage(userDataPath, entry.path, replace)
       const resource =
         'mascot' in result ? result.mascot : 'appearance' in result ? result.appearance : undefined
       if (result.success && resource) {
@@ -1027,7 +1143,7 @@ export function createOnlineAppearanceService(
   }
 
   const discard = (token: unknown): { success: boolean } => {
-    if (typeof token === 'string') dropEntry(token)
+    if (typeof token === 'string' && !cache.get(token)?.installing) dropEntry(token)
     return { success: true }
   }
 

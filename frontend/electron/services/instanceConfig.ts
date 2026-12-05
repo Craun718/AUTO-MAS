@@ -7,6 +7,7 @@
  * 不依赖本目录下其它服务，避免与环境或后端启动服务形成循环导入。
  */
 
+import * as fs from 'node:fs'
 import * as path from 'path'
 import { app } from 'electron'
 import type { ApplicationEnvironment, BackendOwnership } from '../../src/types/environment'
@@ -23,9 +24,15 @@ const DEV_STOP_ALL_TASKS_SHORTCUT = 'Control+Shift+Alt+N'
 
 // ==================== 工具函数 ====================
 
-// 应用环境只由打包状态决定，不受宿主 NODE_ENV 或开发服务器地址影响。
+/** 显式选择开发后端；不读取 .env，不根据端口或目录是否存在自动切换。 */
+export function getDeveloperBackendRepo(): string | undefined {
+  const configured = process.env.AUTO_MAS_BACKEND_REPO?.trim()
+  return configured ? path.resolve(configured) : undefined
+}
+
+// 使用开发后端的安装版也隔离端口、用户数据与遥测。
 export function getApplicationEnvironment(): ApplicationEnvironment {
-  return app?.isPackaged ? 'production' : 'development'
+  return app?.isPackaged && !getDeveloperBackendRepo() ? 'production' : 'development'
 }
 
 export function isDevelopmentEnvironment(): boolean {
@@ -45,7 +52,7 @@ export function getBackendOwnership(): BackendOwnership {
 }
 
 export function getDevelopmentServerUrl(): string | undefined {
-  return isDevelopmentEnvironment() ? process.env.VITE_DEV_SERVER_URL : undefined
+  return !app?.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
 }
 
 // 解析端口号，非法值返回 undefined 交由调用方回退
@@ -83,12 +90,22 @@ export function getDefaultApiEndpoints(): { local: string; websocket: string } {
 }
 
 /** 开发版使用独立的用户数据目录；正式版名称来自 package.json 的 productName。 */
-export function applyInstanceIdentity(): void {
+export function applyInstanceIdentity(): boolean {
   if (!app || !isDevelopmentEnvironment()) {
-    return
+    return false
   }
 
   const instanceName = `${app.getName()}-dev`
-  app.setPath('userData', path.join(app.getPath('appData'), instanceName))
+  const developerHome = process.env.AUTO_MAS_DEVELOPER_HOME?.trim()
+  const userData = developerHome
+    ? path.resolve(developerHome, instanceName)
+    : path.join(app.getPath('appData'), instanceName)
+  if (developerHome) {
+    fs.mkdirSync(userData, { recursive: true })
+    const profile = path.relative(fs.realpathSync(developerHome), fs.realpathSync(userData))
+    if (profile !== instanceName) throw new Error('工作树用户数据目录不能链接到其他目录')
+  }
+  app.setPath('userData', userData)
   app.setName(instanceName)
+  return Boolean(developerHome)
 }

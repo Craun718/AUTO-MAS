@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { message } from 'ant-design-vue'
 import { formatRuntimeProgress } from './runtimeProgress'
 import { finishInitializationEntry } from './finishInitializationEntry'
-import { beginAnalyticsOperation } from '@/utils/analytics'
+import { beginAnalyticsOperation, beginInitializationAnalytics } from '@/utils/analytics'
 import type { AnalyticsEventProps } from '@/types/analytics'
 import { getBackendVersion } from '@/composables/useVersionService'
 import { canRestoreWorkspace, decideFailureActions } from '@/utils/initializationDecision'
@@ -115,7 +115,7 @@ export function useInitializationFlow() {
   let skippedStage = false
   const ensureAnalyticsAttempt = () => {
     if (!analyticsAttempt) {
-      analyticsAttempt = beginAnalyticsOperation('initialization_finished_v2')
+      analyticsAttempt = beginInitializationAnalytics()
       skippedStage = false
     }
   }
@@ -294,6 +294,9 @@ export function useInitializationFlow() {
       state.progressIndeterminate = progress.indeterminate ?? progress.progress === undefined
     }
 
+    if (progress.runtimeStatus === 'retrying') state.messageKey = 'bootstrap.init.msg.autoRetry'
+    else if (state.message === 'bootstrap.init.msg.backingUpUpgrade')
+      state.messageKey = state.message
     if (previousStatus !== state.status || previousMessage !== state.message) {
       logger.info(`[${stepKey}] ${state.message || state.status}`)
     }
@@ -345,7 +348,7 @@ export function useInitializationFlow() {
     if (!steps.some(step => step.key === progress.stage)) return
 
     const stepKey = progress.stage as InitializationStepKey
-    if (stepKey === 'backend' || RUNTIME_TAKEOVER_STEPS.has(stepKey)) return
+    if (RUNTIME_TAKEOVER_STEPS.has(stepKey)) return
 
     currentStepIndex.value = steps.findIndex(step => step.key === stepKey)
     handleProgress(stepKey, progress)

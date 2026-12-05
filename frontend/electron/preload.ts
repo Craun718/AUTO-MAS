@@ -13,32 +13,27 @@ import type {
   DesktopMascotTaskMenu,
 } from '../src/types/desktopMascot'
 
-// 环境在页面执行前可用；沙箱 preload 只读取主进程传入的启动参数。
-contextBridge.exposeInMainWorld(
-  'appEnvironment',
-  process.argv.includes('--auto-mas-environment=production') ? 'production' : 'development'
-)
-contextBridge.exposeInMainWorld(
-  'backendOwnership',
-  process.argv.includes('--auto-mas-backend-ownership=external') ? 'external' : 'owned'
-)
-
-window.addEventListener('DOMContentLoaded', () => {
-  // 预加载脚本已加载
-})
-
-// 暴露安全的 API 给渲染进程
-contextBridge.exposeInMainWorld('electronAPI', {
+const electronAPI = {
   analytics: {
     getContext: () => ipcRenderer.invoke('analytics:context'),
+    beginInitialization: () => ipcRenderer.invoke('analytics:initialization-begin'),
+    finishInitialization: (
+      context: number | null,
+      attempt: number | null,
+      event: RendererAnalyticsEvent
+    ) => ipcRenderer.send('analytics:initialization-finish', context, attempt, event),
     trackEvent: (context: number, event: RendererAnalyticsEvent) =>
       ipcRenderer.send('analytics:event', context, event),
   },
   isMacOS: process.platform === 'darwin',
   installFluxdown: (mirror: string) => ipcRenderer.invoke('fluxdown:install', mirror),
   openDevTools: () => ipcRenderer.invoke('open-dev-tools'),
-  selectFolder: () => ipcRenderer.invoke('select-folder'),
-  selectFile: (filters?: unknown[]) => ipcRenderer.invoke('select-file', filters),
+  verifyMysteryAccessCode: (accessCode: string, context: unknown) =>
+    ipcRenderer.invoke('mystery:verify', accessCode, context),
+  selectFolder: (options?: { title?: string; defaultPath?: string }) =>
+    ipcRenderer.invoke('select-folder', options),
+  selectFile: (filters?: unknown[], options?: { title?: string; defaultPath?: string }) =>
+    ipcRenderer.invoke('select-file', filters, options),
   saveTextFile: (
     defaultName: string,
     content: string,
@@ -46,9 +41,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
     dialogOptions?: { dialogTitle?: string; buttonLabel?: string }
   ) => ipcRenderer.invoke('save-text-file', defaultName, content, filters, dialogOptions),
   openUrl: (url: string) => ipcRenderer.invoke('open-url', url),
-  discoverOkwwPath: () => ipcRenderer.invoke('okww-path-discovery:discover-okww'),
-  discoverWutheringWavesPath: () =>
-    ipcRenderer.invoke('okww-path-discovery:discover-wuthering-waves'),
 
   // 窗口控制
   windowMinimize: () => ipcRenderer.invoke('window-minimize'),
@@ -175,7 +167,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 配置文件操作
   saveConfig: (config: unknown, defaults?: unknown) =>
     ipcRenderer.invoke('save-config', config, defaults),
-  loadConfig: () => ipcRenderer.invoke('load-config'),
+  loadConfig: (strict?: boolean) =>
+    strict === true ? ipcRenderer.invoke('load-config', true) : ipcRenderer.invoke('load-config'),
   resetConfig: () => ipcRenderer.invoke('reset-config'),
 
   // 应用初始化版本（保存前端版本号用于比对）
@@ -219,21 +212,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 日志文件操作
   exportLogs: (dialogLabels?: { title: string; zipFilterName: string }) =>
     ipcRenderer.invoke('log:export', dialogLabels),
-  exportMaaIssueReport: (dialogLabels?: { title: string; zipFilterName: string }) =>
-    ipcRenderer.invoke('maa:exportIssueReport', undefined, dialogLabels),
-  exportMaaEndIssueReport: () => ipcRenderer.invoke('maaend:exportIssueReport'),
-  exportOkwwIssueReport: () => ipcRenderer.invoke('okww:exportIssueReport'),
-  exportOkNteIssueReport: () => ipcRenderer.invoke('oknte:exportIssueReport'),
-  exportZzzOdIssueReport: () => ipcRenderer.invoke('zzzod:exportIssueReport'),
-  exportWhimboxIssueReport: () => ipcRenderer.invoke('whimbox:exportIssueReport'),
-  exportBetterGIIssueReport: () => ipcRenderer.invoke('bettergi:exportIssueReport'),
-  listMaaFWIssueReportScripts: (configTypes: string[]) =>
-    ipcRenderer.invoke('maafw:listIssueReportScripts', configTypes),
-  exportMaaFWIssueReport: (scriptId: string) =>
-    ipcRenderer.invoke('maafw:exportIssueReport', scriptId),
-  exportM9AIssueReport: () => ipcRenderer.invoke('m9a:exportIssueReport'),
-  exportMSSIssueReport: () => ipcRenderer.invoke('mss:exportIssueReport'),
+  specialtyIssueReportOptions: () => ipcRenderer.invoke('specialty:issueReportOptions'),
+  exportSpecialtyIssueReport: (
+    target: string | { configType: string },
+    dialogLabels?: { title: string; zipFilterName: string }
+  ) => ipcRenderer.invoke('specialty:exportIssueReport', target, dialogLabels),
   exportDataBackup: () => ipcRenderer.invoke('data:backup'),
+  getUpgradeBackupDirectory: () => ipcRenderer.invoke('upgrade-backup:directory'),
+  chooseUpgradeBackupDirectory: (reset: boolean) =>
+    ipcRenderer.invoke('upgrade-backup:choose-directory', reset),
+  confirmUpgradeBackupDirectory: (id: string) =>
+    ipcRenderer.invoke('upgrade-backup:confirm-directory', id),
+  cancelUpgradeBackupDirectory: (id: string) =>
+    ipcRenderer.invoke('upgrade-backup:cancel-directory', id),
   // 传 fromOffset 时只读该字节偏移之后的新增部分，返回 { content, size, reset }
   getLogs: (lines?: number, fileName?: string, fromOffset?: number) =>
     ipcRenderer.invoke('log:getContent', lines, fileName, fromOffset),
@@ -314,6 +305,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('appearance:inspect-local', zipPath, category),
   inspectAppearanceCover: (imagePath: string) =>
     ipcRenderer.invoke('appearance:inspect-cover', imagePath),
+  onOnlineAppearancePrepareProgress: (callback: (progress: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, progress: unknown) => callback(progress)
+    ipcRenderer.on('appearance:online-prepare-progress', listener)
+    return () => ipcRenderer.removeListener('appearance:online-prepare-progress', listener)
+  },
   onAppearanceChanged: (callback: () => void) => {
     const listener = () => callback()
     ipcRenderer.on('appearance-changed', listener)
@@ -333,6 +329,43 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pullRepository: (rebuild?: boolean) => ipcRenderer.invoke('pull-repository', rebuild),
   installDependencies: (rebuild?: boolean) => ipcRenderer.invoke('install-dependencies', rebuild),
   getRuntimeInitContext: () => ipcRenderer.invoke('get-runtime-init-context'),
+  appUpdateCheck: (input: import('./services/appUpdateTypes').AppUpdateSettings) =>
+    /* 将应用版本检查请求交给主进程，渲染进程只接收查询结果。 */ ipcRenderer.invoke(
+      'app-update:check',
+      input
+    ),
+  appUpdateStatus: () =>
+    /* 向主进程读取当前应用更新快照，用于恢复界面状态。 */ ipcRenderer.invoke('app-update:status'),
+  appUpdateStart: (
+    version: string,
+    input: import('./services/appUpdateTypes').AppUpdateSettings,
+    downloader?: 'builtin' | 'fluxdown'
+  ) =>
+    /* 将目标版本、来源设置和可选下载渠道交给主进程启动下载。 */ ipcRenderer.invoke(
+      'app-update:start',
+      version,
+      input,
+      downloader
+    ),
+  appUpdateCancel: () =>
+    /* 请求主进程取消当前应用更新下载并等待收尾。 */ ipcRenderer.invoke('app-update:cancel'),
+  appUpdateSwitch: () =>
+    /* 请求主进程将当前 GitHub 更新下载切换到 CNB。 */ ipcRenderer.invoke('app-update:switch'),
+  appUpdateInstall: () =>
+    /* 请求主进程校验并安装已经完成准备的应用更新包。 */ ipcRenderer.invoke('app-update:install'),
+  onAppUpdate: (callback: (event: import('./services/appUpdateTypes').AppUpdateEvent) => void) => {
+    // 订阅应用更新事件，并返回取消订阅函数供页面生命周期清理。
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      event: import('./services/appUpdateTypes').AppUpdateEvent
+    ) => /* 移除 Electron 原始事件参数，仅将约定的更新事件交给页面回调。 */ callback(event)
+    ipcRenderer.on('app-update:event', listener)
+    return () =>
+      /* 解除当前回调对应的应用更新事件监听，避免页面卸载后重复处理。 */ ipcRenderer.removeListener(
+        'app-update:event',
+        listener
+      )
+  },
   checkRuntimeBinaryUpdate: () => ipcRenderer.invoke('check-runtime-binary-update'),
   updateRuntimeBinary: () => ipcRenderer.invoke('update-runtime-binary'),
   onRuntimeBinaryProgress: (callback: (progress: unknown) => void) => {
@@ -344,6 +377,67 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // API 端点获取
   getApiEndpoint: (key: string) => ipcRenderer.invoke('get-api-endpoint', key),
+  desktopSessionSupported: () => ipcRenderer.invoke('desktop-session:supported'),
+  desktopSessionOpen: (input: import('./services/desktopSessionProtocol').DesktopSessionRequest) =>
+    ipcRenderer.invoke('desktop-session:open', input),
+  desktopSessionConnectForTask: (
+    login?: import('./services/desktopSessionProtocol').DesktopSessionFirstLogin
+  ) => ipcRenderer.invoke('desktop-session:connect-for-task', login),
+  desktopSessionCancelTaskConnect: (id: number) =>
+    ipcRenderer.invoke('desktop-session:cancel-task-connect', id),
+  desktopSessionCheck: () => ipcRenderer.invoke('desktop-session:check'),
+  desktopSessionGetPrompt: () => ipcRenderer.invoke('desktop-session:prompt:get'),
+  desktopSessionRespondToPrompt: (
+    id: number,
+    action: import('./services/desktopSessionProtocol').DesktopSessionPromptAction
+  ) => ipcRenderer.invoke('desktop-session:prompt:respond', id, action),
+  onDesktopSessionPrompt: (callback: () => void) => {
+    const listener = () => callback()
+    ipcRenderer.on('desktop-session:prompt', listener)
+    return () => ipcRenderer.removeListener('desktop-session:prompt', listener)
+  },
+  desktopSessionRepair: (
+    plan: import('./services/desktopSessionProtocol').DesktopSessionRepair[]
+  ) => ipcRenderer.invoke('desktop-session:repair', plan),
+  desktopSessionExportLogs: () => ipcRenderer.invoke('desktop-session:export-logs'),
+  desktopSessionPending: () => ipcRenderer.invoke('desktop-session:pending'),
+  desktopSessionStart: (
+    input: import('./services/desktopSessionProtocol').DesktopSessionStartRequest
+  ) => ipcRenderer.invoke('desktop-session:start', input),
+  desktopSessionBounds: (bounds: Electron.Rectangle) =>
+    ipcRenderer.send('desktop-session:bounds', bounds),
+  desktopSessionWindow: (action: 'show' | 'hide') =>
+    ipcRenderer.send('desktop-session:window', action),
+  authorizeLocalTool: (base: string, plugin: string, activation: string, page: string) =>
+    ipcRenderer.invoke('tool-panel:authorize', base, plugin, activation, page),
+  onDesktopSessionConnectionChanged: (callback: (id: number | null) => void) => {
+    const listener = (_: Electron.IpcRendererEvent, id: number | null) => callback(id)
+    ipcRenderer.on('desktop-session:connection-changed', listener)
+    return () => ipcRenderer.removeListener('desktop-session:connection-changed', listener)
+  },
+  desktopSessionVolume: (volume: number) => ipcRenderer.send('desktop-session:volume', volume),
+  desktopSessionLogs: () => ipcRenderer.invoke('desktop-session:logs'),
+  onDesktopSessionState: (
+    callback: (state: import('./services/desktopSessionProtocol').DesktopSessionSnapshot) => void
+  ) => {
+    const listener = (_event: Electron.IpcRendererEvent, state: Parameters<typeof callback>[0]) =>
+      callback(state)
+    ipcRenderer.on('desktop-session:state', listener)
+    return () => ipcRenderer.removeListener('desktop-session:state', listener)
+  },
+  onDesktopSessionPending: (callback: () => void) => {
+    const listener = () => callback()
+    ipcRenderer.on('desktop-session:pending', listener)
+    return () => ipcRenderer.removeListener('desktop-session:pending', listener)
+  },
+  onDesktopSessionTasksStarted: (
+    callback: (tasks: import('./services/desktopSessionProtocol').DesktopQueueResult[]) => void
+  ) => {
+    const listener = (_event: Electron.IpcRendererEvent, tasks: Parameters<typeof callback>[0]) =>
+      callback(tasks)
+    ipcRenderer.on('desktop-session:tasks-started', listener)
+    return () => ipcRenderer.removeListener('desktop-session:tasks-started', listener)
+  },
 
   // Runtime 完整初始化流程
   initialize: (targetBranch?: string, startBackend?: boolean) =>
@@ -351,7 +445,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 后端服务管理（startBackend/stopBackend 与 backendStart 两套命名都有渲染进程在用，先都保留）
   backendStart: (retry?: boolean) => ipcRenderer.invoke('backend-start', retry),
-  backendRestart: (reason?: 'manual' | 'recovery') => ipcRenderer.invoke('backend-restart', reason),
+  backendRestart: (reason?: 'manual' | 'recovery' | 'update') =>
+    ipcRenderer.invoke('backend-restart', reason),
   backendStatus: () => ipcRenderer.invoke('backend-status'),
   checkRuntimeBackendUpdate: () => ipcRenderer.invoke('check-runtime-backend-update'),
 
@@ -382,4 +477,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   removeBackendStatusListener: () => {
     ipcRenderer.removeAllListeners('backend-status')
   },
-})
+}
+
+if (process.isMainFrame) {
+  // 环境在页面执行前可用；沙箱 preload 只读取主进程传入的启动参数。
+  contextBridge.exposeInMainWorld(
+    'appEnvironment',
+    process.argv.includes('--auto-mas-environment=production') ? 'production' : 'development'
+  )
+  contextBridge.exposeInMainWorld(
+    'backendOwnership',
+    process.argv.includes('--auto-mas-backend-ownership=external') ? 'external' : 'owned'
+  )
+  contextBridge.exposeInMainWorld('electronAPI', electronAPI)
+}
